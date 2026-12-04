@@ -1,0 +1,56 @@
+# An example secret-broker policy. It holds no secret values: those are set with
+# `secret-broker set NAME`, outside any conversation with a model.
+# Everything not allowed here is refused.
+version = 1
+# Hosts a request that uses no secret may call (for example a public status endpoint).
+allowed_hosts = ["status.example.com"]
+# Private, loopback or link-local names or networks the broker may reach. Empty: none.
+allow_private = []
+max_response_bytes = 65536
+timeout_seconds = 20
+
+[store]
+default = "keychain"                 # keychain | file | aws
+# For the encrypted file store:
+# file_path = "secrets.enc.json"     # relative to the broker's directory
+# file_key = "passphrase-file"       # or "keychain"
+# passphrase_file = "passphrase"
+# For the aws store (read with the credentials of whoever runs the broker):
+# aws_region = "us-east-1"
+# aws_profile = "read-only-secrets"
+
+[secrets.ACME_TOKEN]
+description = "Acme API, read-only token"
+hosts = ["api.acme.example"]
+methods = ["GET"]
+placements = ["header:Authorization"]
+rate_limit = "60/minute"
+
+[secrets.ACME_SEARCH_KEY]
+description = "Acme search key, sent as ?key="
+hosts = ["search.acme.example"]
+placements = ["query:key"]
+
+[secrets.WEBHOOK_SIGNING_KEY]
+description = "Signs outgoing webhook bodies; never sent anywhere"
+sign = ["hmac-sha256"]
+
+[secrets.RELEASE_SIGNER]
+description = "ML-DSA-65 release signing key (32-byte seed, hex)"
+sign = ["ml-dsa-65"]
+key_encoding = "hex"
+
+[secrets.NEW_PARTNER_WEBHOOK_SECRET]
+description = "Created by the broker, then registered with the partner's API"
+hosts = ["api.partner.example"]
+methods = ["POST"]
+placements = ["body"]
+allow_generate = true
+
+[secrets.BILLING_API_KEY]
+description = "Billing API key, kept in AWS Secrets Manager"
+store = "aws"
+aws_secret_id = "acme/billing"
+aws_json_key = "api_key"
+hosts = ["billing.acme.example"]
+placements = ["header:X-Api-Key"]

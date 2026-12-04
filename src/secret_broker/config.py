@@ -1,0 +1,37 @@
+"""Where the broker keeps its files: the policy, the audit log and the HTTP token's hash."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+HOME_ENV = "SECRET_BROKER_HOME"
+POLICY_FILE = "policy.toml"
+AUDIT_FILE = "audit.log"
+TOKEN_FILE = "http-token.sha256"  # noqa: S105 (a file name; the file holds a hash)
+
+
+def home() -> Path:
+    """The broker's directory: $SECRET_BROKER_HOME, else ~/.config/secret-broker."""
+    configured = os.environ.get(HOME_ENV)
+    return (
+        Path(configured).expanduser() if configured else Path.home() / ".config" / "secret-broker"
+    )
+
+
+def ensure_home(path: Path | None = None) -> Path:
+    path = path or home()
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def write_private(path: Path, data: bytes) -> None:
+    """Write a file readable only by its owner, replacing it in one step."""
+    tmp = path.with_name(f".{path.name}.tmp")
+    descriptor = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(descriptor, data)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.replace(tmp, path)

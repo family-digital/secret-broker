@@ -1,0 +1,197 @@
+"""The MCP server, driven through the official SDK client: in process, over stdio and over HTTP."""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import httpx2
+import pytest
+import uvicorn
+from mcp import Client
+from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.client.streamable_http import streamable_http_client
+
+from secret_broker import policy as policy_module
+from secret_broker.http_auth import BearerAuth, new_token
+from secret_broker.redact import forms
+from secret_broker.server import build
+
+TOOLS = {"list_secrets", "http_request", "sign", "generate_secret", "tls_info"}
+
+
+@pytest.mark.anyio
+async def test_lists_exactly_the_five_tools(setup) -> None:
+    async with Client(build(setup.broker)) as client:
+        tools = await client.list_tools()
+    assert {t.name for t in tools.tools} == TOOLS
+    schema = {t.name: t.input_schema for t in tools.tools}
+    assert set(schema["http_request"]["properties"]) == {
+        "method",
+        "url",
+        "headers",
+        "body",
+        "follow_redirects",
+    }
+    # there is no way to read or enter a value through the server
+    assert not any(
+        "value" in name or "get_secret" in name or "set_secret" in name for name in schema
+    )
+
+
+@pytest.mark.anyio
+async def test_a_refusal_is_an_error_result(setup) -> None:
+    async with Client(build(setup.broker)) as client:
+        result = await client.call_tool(
+            "http_request", {"method": "GET", "url": "http://api.example.test/", "headers": {}}
+        )
+    assert result.is_error
+    assert "only https" in result.content[0].text
+
+
+def write_home(home: Path, backend, pki) -> Path:  # type: ignore[no-untyped-def]
+    from tests.conftest import policy_raw
+
+    raw = policy_raw(backend, pki)
+    raw["allow_private"] = ["127.0.0.0/8", "::1/128"]
+    raw["secrets"]["API_TOKEN"]["hosts"] = [f"localhost:{backend.port}"]
+    passphrase = home / "passphrase"
+    passphrase.write_text(secrets.token_urlsafe(24))
+    raw["store"] = {
+        "default": "file",
+        "file_key": "passphrase-file",
+        "passphrase_file": "passphrase",
+        "scrypt_n": 1024,
+    }
+    (home / "policy.toml").write_text(policy_module.dump(raw))
+    return home
+
+
+def cli(home: Path, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "SECRET_BROKER_HOME": str(home)}
+    return subprocess.run(
+        [sys.executable, "-m", "secret_broker", *args],
+        input=stdin,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.anyio
+async def test_stdio_server_end_to_end(tmp_path, backend, pki) -> None:
+    home = write_home(tmp_path, backend, pki)
+    value = "tok_" + secrets.token_urlsafe(24)
+    done = cli(home, "set", "API_TOKEN", stdin=value + "\n")
+    assert done.returncode == 0, done.stderr
+    assert value not in done.stdout + done.stderr
+
+    errlog = (tmp_path / "server-stderr.log").open("w+")
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "secret_broker", "serve"],
+        env={**os.environ, "SECRET_BROKER_HOME": str(home)},
+    )
+    async with Client(stdio_client(params, errlog=errlog)) as client:
+        tools = await client.list_tools()
+        assert {t.name for t in tools.tools} == TOOLS
+        result = await client.call_tool(
+            "http_request",
+            {
+                "method": "GET",
+                "url": f"https://localhost:{backend.port}/echo-encodings",
+                "headers": {"X-Api-Key": "{{secret:API_TOKEN}}"},
+            },
+        )
+        refused = await client.call_tool(
+            "http_request",
+            {
+                "method": "GET",
+                "url": f"https://other.example.test:{backend.port}/echo",
+                "headers": {"X-Api-Key": "{{secret:API_TOKEN}}"},
+            },
+        )
+    errlog.flush()
+    assert not result.is_error, result.content
+    assert refused.is_error
+    assert backend.last["headers"]["x-api-key"] == value
+    body = json.loads(result.structured_content["body"])
+    assert body["raw"] == "[REDACTED:API_TOKEN]"
+
+    texts = [json.dumps(result.structured_content), refused.content[0].text]
+    texts += [(tmp_path / "server-stderr.log").read_text(), (home / "audit.log").read_text()]
+    texts += [(home / "secrets.enc.json").read_text()]
+    blob = "\n".join(texts).encode()
+    for form in forms(value):
+        assert form not in blob
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture
+def http_server(setup, tmp_path):  # type: ignore[no-untyped-def]
+    token = new_token(tmp_path / "token.sha256")
+    app = build(setup.broker).streamable_http_app(host="127.0.0.1")
+    port = free_port()
+    server = uvicorn.Server(
+        uvicorn.Config(
+            BearerAuth(app, (tmp_path / "token.sha256").read_text().strip()),
+            host="127.0.0.1",
+            port=port,
+            log_level="warning",
+            access_log=False,
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    yield f"http://127.0.0.1:{port}/mcp", token
+    server.should_exit = True
+    thread.join(5)
+
+
+def test_http_refuses_callers_without_the_token(http_server) -> None:
+    url, token = http_server
+    for header in (None, "Bearer wrong-token", f"Basic {token}", f"Bearer {token}x"):
+        request = urllib.request.Request(url, method="POST", data=b"{}")
+        if header:
+            request.add_header("Authorization", header)
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=5)
+        assert caught.value.code == 401
+
+
+@pytest.mark.anyio
+async def test_http_serves_callers_with_the_token(http_server) -> None:
+    url, token = http_server
+    headers = {"Authorization": f"Bearer {token}"}
+    async with (
+        httpx2.AsyncClient(headers=headers) as http,
+        Client(streamable_http_client(url, http_client=http)) as client,
+    ):
+        tools = await client.list_tools()
+    assert {t.name for t in tools.tools} == TOOLS
+
+
+def test_serve_refuses_to_listen_off_loopback_without_tls(tmp_path, backend, pki) -> None:
+    home = write_home(tmp_path, backend, pki)
+    assert "token new" in cli(home, "serve", "--http").stderr
+    assert cli(home, "token", "new").returncode == 0
+    done = cli(home, "serve", "--http", "--host", "0.0.0.0")
+    assert done.returncode == 2
+    assert "without TLS" in done.stderr

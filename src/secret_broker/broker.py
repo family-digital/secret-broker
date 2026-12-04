@@ -1,0 +1,791 @@
+"""What the tools do, apart from MCP: checks, substitution, the request, redaction, audit.
+
+Every public method returns data that holds no stored value, and raises BrokerError with a message
+that holds none. A refusal happens before any value is read from a store.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import collections
+import hashlib
+import hmac
+import http.client
+import json
+import math
+import re
+import secrets as random
+import socket
+import ssl
+import string
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import quote, quote_plus, unquote_plus, urljoin, urlsplit
+
+from secret_broker import net, tls_probe
+from secret_broker.audit import Audit
+from secret_broker.policy import (
+    HEADER_NAME,
+    HOST,
+    METHODS,
+    NEVER_RETURNED,
+    Policy,
+    SecretPolicy,
+)
+from secret_broker.redact import EMPTY, Redactor
+from secret_broker.stores import StoreError, Stores
+
+PLACEHOLDER = re.compile(r"\{\{secret:([A-Za-z_][A-Za-z0-9_]{0,63})\}\}")
+# Anything that looks like the start of a placeholder; one that is not well formed is refused
+# rather than sent as literal text.
+LOOSE = re.compile(r"\{\{\s*secret\s*:", re.IGNORECASE)
+REDIRECTS = {301, 302, 303, 307, 308}
+REFUSED_REQUEST_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "te",
+        "upgrade",
+        "expect",
+        "accept-encoding",
+        "proxy-authorization",
+        "proxy-connection",
+    }
+)
+DEFAULT_RESPONSE_HEADERS = frozenset(
+    {
+        "cache-control",
+        "content-language",
+        "content-length",
+        "content-type",
+        "date",
+        "etag",
+        "last-modified",
+        "link",
+        "location",
+        "ratelimit-limit",
+        "ratelimit-remaining",
+        "ratelimit-reset",
+        "request-id",
+        "retry-after",
+        "www-authenticate",
+        "x-ratelimit-limit",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+        "x-request-id",
+    }
+)
+TEXT_TYPES = re.compile(
+    r"^(text/|application/([a-z.+-]*\+)?(json|xml|javascript|x-www-form-urlencoded))"
+)
+# Content types and leading bytes of compressed data, which redaction cannot look inside.
+COMPRESSED_TYPES = re.compile(
+    r"^application/(x-)?(gzip|gzip-compressed|zip|zip-compressed|bzip2?|xz|lzma|lzip|zstd|"
+    r"compress|7z-compressed|rar-compressed|vnd\.rar|brotli)\b"
+)
+COMPRESSED_MAGIC = re.compile(
+    rb"^(?:\x1f\x8b"  # gzip
+    rb"|PK\x03\x04|PK\x05\x06|PK\x07\x08"  # zip
+    rb"|BZh[1-9]1AY&SY"  # bzip2
+    rb"|\xfd7zXZ\x00"  # xz
+    rb"|\x28\xb5\x2f\xfd"  # zstd
+    rb"|7z\xbc\xaf\x27\x1c"  # 7z
+    rb"|Rar!\x1a\x07"  # rar
+    rb"|\x1f\x9d)"  # compress
+)
+MAX_MESSAGE_BYTES = 1024 * 1024
+MIN_VALUE_LENGTH = 8
+
+
+class BrokerError(Exception):
+    """A tool call failed or was refused. The message holds no stored value."""
+
+
+class Refused(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class _Call:
+    """What the audit log and the error path need to know about the call in progress."""
+
+    def __init__(self) -> None:
+        self.secrets: list[str] = []
+        self.host: str | None = None
+        self.method: str | None = None
+        self.status: int | None = None
+        self.redactor: Redactor = EMPTY
+
+
+class Broker:
+    def __init__(
+        self,
+        policy: Policy,
+        stores: Stores,
+        audit: Audit,
+        resolver: net.Resolver = net.system_resolver,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.policy = policy
+        self.stores = stores
+        self.audit = audit
+        self.resolver = resolver
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._generate_lock = threading.Lock()
+        self._recent: dict[str, collections.deque[float]] = collections.defaultdict(
+            collections.deque
+        )
+        self._usage: dict[str, dict[str, Any]] = collections.defaultdict(
+            lambda: {"calls": 0, "refused": 0, "last_used": None}
+        )
+
+    # Shared machinery ------------------------------------------------------------------------
+
+    @contextmanager
+    def _call(self, tool: str) -> Iterator[_Call]:
+        call = _Call()
+        try:
+            yield call
+        except Refused as err:
+            self._count(call.secrets, refused=True)
+            self.audit.record(tool, "refused", reason=err.code, **self._where(call))
+            raise BrokerError(call.redactor.text(err.message)) from None
+        except net.AddressRefused as err:
+            self._count(call.secrets, refused=True)
+            self.audit.record(tool, "refused", reason=err.code, **self._where(call))
+            raise BrokerError(call.redactor.text(str(err))) from None
+        except BrokerError:
+            raise
+        except Exception as err:  # every other failure, described without its own text
+            self.audit.record(tool, "error", reason=type(err).__name__, **self._where(call))
+            raise BrokerError(call.redactor.text(describe(err))) from None
+        else:
+            self._count(call.secrets, refused=False)
+            self.audit.record(tool, "ok", status=call.status, **self._where(call))
+
+    @staticmethod
+    def _where(call: _Call) -> dict[str, Any]:
+        return {"secrets": call.secrets, "host": call.host, "method": call.method}
+
+    def _count(self, names: list[str], refused: bool) -> None:
+        now = datetime.now(UTC).isoformat(timespec="seconds")
+        with self._lock:
+            for name in names:
+                usage = self._usage[name]
+                usage["refused" if refused else "calls"] += 1
+                if not refused:
+                    usage["last_used"] = now
+
+    def _secret(self, name: str) -> SecretPolicy:
+        secret = self.policy.secrets.get(name)
+        if secret is None:
+            raise Refused("unknown-secret", f"the policy has no secret named {name}")
+        return secret
+
+    def _take_rate(self, secret: SecretPolicy) -> None:
+        rate = secret.rate()
+        if rate is None:
+            return
+        count, window = rate
+        now = self.clock()
+        with self._lock:
+            recent = self._recent[secret.name]
+            while recent and recent[0] <= now - window:
+                recent.popleft()
+            if len(recent) >= count:
+                raise Refused(
+                    "rate-limit", f"{secret.name} is over its rate limit ({secret.rate_limit})"
+                )
+            recent.append(now)
+
+    def _load(self, secret: SecretPolicy) -> str:
+        value = self.stores.for_secret(secret).get(secret)
+        if value is None:
+            raise Refused(
+                "no-value",
+                f"{secret.name} has no value yet: set it with `secret-broker set {secret.name}`",
+            )
+        if len(value) < MIN_VALUE_LENGTH:
+            raise Refused("short-value", f"{secret.name}'s value is too short to use safely")
+        return value
+
+    def _watch(self, values: dict[str, str]) -> dict[str, str]:
+        """The values to redact from an answer: those sent, and every other value the policy
+        names. Any host may hold any of them and send it back: a value written to one host by one
+        request can be read back from the same or another host by a later request, and a key
+        shared with a partner (a webhook secret) may be in the partner's answers."""
+        watched = dict(values)
+        for secret in self.policy.secrets.values():
+            if secret.name in watched:
+                continue
+            try:
+                value = self.stores.for_secret(secret).get(secret)
+            except StoreError:
+                raise Refused(
+                    "redaction",
+                    f"{secret.name} could not be read, so the answer could not be checked for it",
+                ) from None
+            if value:
+                watched[secret.name] = value
+        return watched
+
+    # list_secrets ----------------------------------------------------------------------------
+
+    def list_secrets(self) -> dict[str, Any]:
+        with self._call("list_secrets"):
+            with self._lock:
+                usage = {name: dict(u) for name, u in self._usage.items()}
+            return {
+                "placeholder": "{{secret:NAME}}",
+                "secrets": [
+                    {
+                        "name": s.name,
+                        "description": s.description,
+                        "hosts": list(s.hosts),
+                        "methods": list(s.methods),
+                        "placements": list(s.placements),
+                        "sign": list(s.sign),
+                        "allow_generate": s.allow_generate,
+                        "rate_limit": s.rate_limit,
+                        "store": s.store or self.policy.store.default,
+                        "usage": usage.get(s.name, {"calls": 0, "refused": 0, "last_used": None}),
+                    }
+                    for s in self.policy.secrets.values()
+                ],
+                "hosts_without_secrets": list(self.policy.allowed_hosts),
+            }
+
+    # http_request ----------------------------------------------------------------------------
+
+    def http_request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: str | None = None,
+        follow_redirects: bool = True,
+    ) -> dict[str, Any]:
+        with self._call("http_request") as call:
+            method = method.upper()
+            call.method = method
+            if method not in METHODS:
+                raise Refused("method", f"method {method} is not one the broker sends")
+            headers = dict(headers or {})
+            parts = urlsplit(url)
+            if parts.scheme.lower() != "https":
+                raise Refused("scheme", "only https URLs are allowed")
+            if LOOSE.search(parts.netloc) or "@" in parts.netloc:
+                raise Refused("url", "the host part of the URL may hold only a host name and port")
+            try:
+                host, port = (parts.hostname or "").lower(), parts.port or 443
+            except ValueError:
+                raise Refused("url", "the URL's port is not a number") from None
+            call.host = host
+            if not host:
+                raise Refused("url", "the URL has no host")
+            if LOOSE.search(parts.fragment):
+                raise Refused("placement", "a secret cannot be placed in the URL's fragment")
+
+            uses: list[tuple[str, str]] = []
+            uses += [(n, "path") for n in self._placeholders(parts.path)]
+            query = parts.query.split("&") if parts.query else []
+            for pair in query:
+                key, _, value = pair.partition("=")
+                if LOOSE.search(key):
+                    raise Refused(
+                        "placement", "a secret cannot be placed in a query parameter's name"
+                    )
+                uses += [(n, f"query:{unquote_plus(key)}") for n in self._placeholders(value)]
+            for pair in query:
+                if ";" in pair and LOOSE.search(pair):
+                    raise Refused(
+                        "placement",
+                        "a query parameter that holds a secret cannot hold ';' (some servers "
+                        "split the query there, which would move the secret to another parameter)",
+                    )
+            for key, value in headers.items():
+                if not isinstance(value, str) or not HEADER_NAME.match(key) or LOOSE.search(key):
+                    raise Refused("header", "a header name is not valid, or holds a placeholder")
+                if key.lower() in REFUSED_REQUEST_HEADERS:
+                    raise Refused("header", f"the broker sets the {key} header itself")
+                uses += [(n, f"header:{key}") for n in self._placeholders(value)]
+            if body is not None:
+                uses += [(n, "body") for n in self._placeholders(body)]
+
+            names = sorted({n for n, _ in uses})
+            call.secrets = names
+            secrets = {n: self._secret(n) for n in names}
+            for name, placement in uses:
+                secret = secrets[name]
+                if not secret.allows_host(host, port):
+                    raise Refused("host-not-allowed", f"{name} may not be sent to {host}:{port}")
+                if method not in secret.methods:
+                    raise Refused("method-not-allowed", f"{name} may not be sent with {method}")
+                if not secret.allows_placement(placement):
+                    raise Refused("placement", f"{name} may not be placed in {placement}")
+            if not names and not self.policy.any_host_allowed(host, port):
+                raise Refused("host-not-allowed", f"{host}:{port} is not in the policy")
+            addresses = net.resolve_checked(self.policy, host, port, self.resolver)
+            for secret in secrets.values():
+                self._take_rate(secret)
+
+            values = {n: self._load(s) for n, s in secrets.items()}
+            redactor = Redactor(self._watch(values))
+            call.redactor = redactor
+            content_type = next((v for k, v in headers.items() if k.lower() == "content-type"), "")
+
+            def fill(text: str, encode: Callable[[str], str]) -> str:
+                return PLACEHOLDER.sub(lambda m: encode(values[m.group(1)]), text)
+
+            path = fill(parts.path or "/", lambda v: quote(v, safe=""))
+            filled_query = []
+            for pair in query:
+                key, sep, value = pair.partition("=")
+                filled_query.append(key + sep + fill(value, lambda v: quote(v, safe="")))
+            target = path + ("?" + "&".join(filled_query) if filled_query else "")
+            sent_headers = []
+            for key, value in headers.items():
+                filled = fill(value, lambda v: v)
+                if any(c in filled for c in "\r\n\0"):
+                    raise Refused("header", f"the {key} header would hold a line break")
+                sent_headers.append((key, filled))
+            data = None
+            if body is not None:
+                if "json" in content_type.lower():
+                    data = fill(body, lambda v: json.dumps(v)[1:-1])
+                elif "x-www-form-urlencoded" in content_type.lower():
+                    data = fill(body, quote_plus)
+                else:
+                    data = fill(body, lambda v: v)
+            payload = data.encode("utf-8") if data is not None else None
+
+            redirects: list[dict[str, Any]] = []
+            refused_redirect = None
+            refused_location = None
+            current_url = url
+            context = net.tls_context(self.policy)
+            limit = self.policy.max_response_bytes
+            while True:
+                raw = net.send(
+                    method,
+                    host,
+                    port,
+                    target,
+                    sent_headers,
+                    payload,
+                    addresses,
+                    context,
+                    self.policy.timeout_seconds,
+                    limit + redactor.longest,
+                )
+                call.status = raw.status
+                location = next((v for k, v in raw.headers if k.lower() == "location"), None)
+                if not (follow_redirects and raw.status in REDIRECTS and location):
+                    break
+                if len(redirects) >= self.policy.max_redirects:
+                    refused_redirect = "too many redirects"
+                    break
+                next_url = urljoin(current_url, location)
+                try:
+                    host, port, method, target, payload, addresses = self._redirect(
+                        next_url, raw.status, method, payload, secrets
+                    )
+                except (Refused, net.AddressRefused) as err:
+                    refused_redirect = getattr(err, "message", None) or str(err)
+                    refused_location = location
+                    break
+                redirects.append({"status": raw.status, "location": redactor.wire(location)})
+                current_url = next_url
+                call.host = host
+
+            result = self._response(raw, redactor, limit)
+            result["secrets_used"] = names
+            result["redirects"] = redirects
+            if refused_redirect:
+                # The reason never repeats the host as parsed (lowercased, so a value in it
+                # would escape the exact-match redaction); the Location is shown as sent.
+                result["redirect_not_followed"] = redactor.text(refused_redirect)
+                result["redirect_location"] = redactor.wire(refused_location or "")
+            return redactor.any(result)  # type: ignore[return-value]
+
+    @staticmethod
+    def _placeholders(text: str) -> list[str]:
+        names = PLACEHOLDER.findall(text)
+        if len(LOOSE.findall(text)) != len(names):
+            raise Refused("placeholder", "a placeholder is not well formed: use {{secret:NAME}}")
+        return names
+
+    def _redirect(
+        self,
+        url: str,
+        status: int,
+        method: str,
+        payload: bytes | None,
+        secrets: dict[str, SecretPolicy],
+    ) -> tuple[str, int, str, str, bytes | None, list[str]]:
+        parts = urlsplit(url)
+        if parts.scheme.lower() != "https":
+            raise Refused("redirect", "the redirect is not to an https URL")
+        if "@" in parts.netloc:
+            raise Refused("redirect", "the redirect URL holds credentials")
+        try:
+            host, port = (parts.hostname or "").lower(), parts.port or 443
+        except ValueError:
+            raise Refused("redirect", "the redirect URL's port is not a number") from None
+        if status == 303 or (status in (301, 302) and method == "POST"):
+            method, payload = "GET", None
+        for secret in secrets.values():
+            if not secret.allows_host(host, port):
+                raise Refused(
+                    "redirect", f"the redirect goes to a host where {secret.name} may not go"
+                )
+            if method not in secret.methods:
+                raise Refused(
+                    "redirect", f"the redirect needs {method}, which {secret.name} may not use"
+                )
+        if not secrets and not self.policy.any_host_allowed(host, port):
+            raise Refused("redirect", "the redirect goes to a host that is not in the policy")
+        try:
+            addresses = net.resolve_checked(self.policy, host, port, self.resolver)
+        except net.AddressRefused:
+            raise Refused(
+                "redirect", "the redirect goes to a host with a private or local address"
+            ) from None
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        return host, port, method, target, payload, addresses
+
+    def _response(self, raw: net.RawResponse, redactor: Redactor, limit: int) -> dict[str, Any]:
+        wanted = DEFAULT_RESPONSE_HEADERS | set(self.policy.response_headers)
+        headers: dict[str, str] = {}
+        for key, value in raw.headers:
+            lower = key.lower()
+            if lower in NEVER_RETURNED or lower not in wanted:
+                continue
+            value = redactor.wire(value)
+            headers[lower] = f"{headers[lower]}, {value}" if lower in headers else value
+        result: dict[str, Any] = {
+            "status": raw.status,
+            "reason": redactor.wire(raw.reason),
+            "headers": headers,
+            "tls": {"version": raw.tls_version, "cipher": raw.cipher, "group": raw.group},
+        }
+        withheld = compressed(raw.headers, raw.body)
+        if withheld:
+            result["body"] = None
+            result["body_withheld"] = f"the body is {withheld}, so it could not be checked"
+            return result
+        body = redactor.bytes_limited(raw.body, limit)
+        result["truncated"] = raw.truncated or len(raw.body) > limit
+        content_type = headers.get("content-type", "")
+        try:
+            result["body"] = body.decode("utf-8")
+        except UnicodeDecodeError:
+            if TEXT_TYPES.match(content_type.lower()) or result["truncated"]:
+                result["body"] = body.decode("utf-8", errors="replace")
+            else:
+                result["body"] = None
+                result["body_base64"] = base64.b64encode(body).decode("ascii")
+        return result
+
+    # sign ------------------------------------------------------------------------------------
+
+    def sign(
+        self,
+        secret: str,
+        algorithm: str,
+        message: str,
+        message_encoding: str = "utf-8",
+        output_encoding: str = "hex",
+    ) -> dict[str, Any]:
+        with self._call("sign") as call:
+            call.secrets = [secret]
+            policy = self._secret(secret)
+            algorithm = algorithm.lower()
+            if algorithm not in policy.sign:
+                raise Refused("sign-not-allowed", f"{secret} may not sign with {algorithm}")
+            data = decode_input(message, message_encoding)
+            if len(data) > MAX_MESSAGE_BYTES:
+                raise Refused("too-large", "the message is larger than 1 MiB")
+            if output_encoding not in ("hex", "base64", "base64url"):
+                raise Refused("encoding", "output_encoding should be hex, base64 or base64url")
+            self._take_rate(policy)
+            value = self._load(policy)
+            call.redactor = Redactor({secret: value})
+            signature, public_key = make_signature(algorithm, value, policy.key_encoding, data)
+            del value
+            result: dict[str, Any] = {
+                "secret": secret,
+                "algorithm": algorithm,
+                "signature": encode_output(signature, output_encoding),
+                "encoding": output_encoding,
+            }
+            if public_key is not None:
+                result["public_key"] = base64.b64encode(public_key).decode("ascii")
+            return call.redactor.any(result)  # type: ignore[return-value]
+
+    # generate_secret -------------------------------------------------------------------------
+
+    def generate_secret(
+        self, name: str, length: int = 32, alphabet: str = "base64url"
+    ) -> dict[str, Any]:
+        with self._call("generate_secret") as call, self._generate_lock:
+            call.secrets = [name]
+            policy = self._secret(name)
+            if not policy.allow_generate:
+                raise Refused(
+                    "generate-not-allowed", f"the policy does not let the broker generate {name}"
+                )
+            if not 16 <= length <= 128:
+                raise Refused("length", "length should be 16 to 128 bytes of randomness")
+            if alphabet not in ("base64url", "hex", "alphanumeric"):
+                raise Refused("alphabet", "alphabet should be base64url, hex or alphanumeric")
+            store = self.stores.for_secret(policy)
+            if not store.writable:
+                raise Refused("read-only-store", f"{name}'s store ({store.kind}) is read-only")
+            if store.get(policy) is not None:
+                raise Refused(
+                    "exists",
+                    f"{name} already has a value; replace it deliberately with `secret-broker set`",
+                )
+            value = new_value(length, alphabet)
+            store.set(name, value)
+            del value
+            return {
+                "name": name,
+                "created": True,
+                "store": store.kind,
+                "bytes_of_randomness": length,
+                "alphabet": alphabet,
+            }
+
+    # tls_info --------------------------------------------------------------------------------
+
+    def tls_info(self, host: str, port: int = 443) -> dict[str, Any]:
+        with self._call("tls_info") as call:
+            host = host.strip().lower().rstrip(".")
+            call.host = host
+            m = HOST.match(host)
+            if not m or m["port"] or host.startswith("*."):
+                raise Refused("host", "give a host name, and the port separately")
+            if not 0 < port < 65536:
+                raise Refused("port", "the port should be 1 to 65535")
+            if not self.policy.any_host_allowed(host, port):
+                raise Refused("host-not-allowed", f"{host}:{port} is not in the policy")
+            addresses = net.resolve_checked(self.policy, host, port, self.resolver)
+            timeout = self.policy.timeout_seconds
+            result: dict[str, Any] = {"host": host, "port": port, "address": addresses[0]}
+            try:
+                result["probe"] = tls_probe.probe(host, addresses[0], port, timeout).as_dict()
+            except (OSError, tls_probe.ProbeError) as err:
+                result["probe"] = {"error": describe(err)}
+            result["handshake"] = handshake(
+                host, port, addresses, net.tls_context(self.policy), timeout
+            )
+            return result
+
+
+def handshake(
+    host: str, port: int, addresses: list[str], context: ssl.SSLContext, timeout: float
+) -> dict[str, Any]:
+    """The broker's own TLS handshake with the host: what it negotiated and the certificate."""
+    try:
+        sock = net.connect_tls(host, port, addresses, context, timeout)
+    except ssl.SSLCertVerificationError as err:
+        return {"verified": False, "error": f"certificate not accepted: {err.verify_message}"}
+    except (OSError, ssl.SSLError) as err:
+        return {"verified": False, "error": describe(err)}
+    with sock:
+        group = getattr(sock, "group", None)
+        cipher = sock.cipher()
+        out: dict[str, Any] = {
+            "verified": True,
+            "version": sock.version(),
+            "cipher": cipher[0] if cipher else None,
+            "group": group() if callable(group) else None,
+            "client_openssl": ssl.OPENSSL_VERSION,
+        }
+        der = sock.getpeercert(binary_form=True)
+    if der:
+        out["certificate"] = certificate_summary(der)
+    return out
+
+
+def certificate_summary(der: bytes) -> dict[str, Any]:
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
+
+    cert = x509.load_der_x509_certificate(der)
+    key = cert.public_key()
+    if isinstance(key, rsa.RSAPublicKey):
+        key_type = f"RSA-{key.key_size}"
+    elif isinstance(key, ec.EllipticCurvePublicKey):
+        key_type = f"EC-{key.curve.name}"
+    elif isinstance(key, ed25519.Ed25519PublicKey | ed448.Ed448PublicKey):
+        key_type = type(key).__name__.replace("PublicKey", "")
+    else:
+        key_type = type(key).__name__.replace("PublicKey", "")
+    oid = cert.signature_algorithm_oid.dotted_string
+    return {
+        "subject": cert.subject.rfc4514_string(),
+        "issuer": cert.issuer.rfc4514_string(),
+        "not_after": cert.not_valid_after_utc.isoformat(),
+        "public_key": key_type,
+        "signature_algorithm": SIGNATURE_OIDS.get(oid, oid),
+    }
+
+
+SIGNATURE_OIDS = {
+    "1.2.840.113549.1.1.10": "RSASSA-PSS",
+    "1.2.840.113549.1.1.11": "sha256WithRSAEncryption",
+    "1.2.840.113549.1.1.12": "sha384WithRSAEncryption",
+    "1.2.840.113549.1.1.13": "sha512WithRSAEncryption",
+    "1.2.840.10045.4.3.2": "ecdsa-with-SHA256",
+    "1.2.840.10045.4.3.3": "ecdsa-with-SHA384",
+    "1.2.840.10045.4.3.4": "ecdsa-with-SHA512",
+    "1.3.101.112": "Ed25519",  # leak-check: allow-pattern (an OID, not an address)
+    "2.16.840.1.101.3.4.3.17": "ML-DSA-44",
+    "2.16.840.1.101.3.4.3.18": "ML-DSA-65",
+    "2.16.840.1.101.3.4.3.19": "ML-DSA-87",
+}
+
+
+def compressed(headers: list[tuple[str, str]], body: bytes) -> str | None:
+    """Why a body cannot be checked for values, or None when it can.
+
+    Every Content-Encoding header and every token in it must be identity; the transfer coding must
+    be absent or exactly chunked (the only one http.client decodes); and the body must not be a
+    compressed file by its content type or its first bytes.
+    """
+    codings = [
+        token.strip().lower()
+        for key, value in headers
+        if key.lower() == "content-encoding"
+        for token in value.split(",")
+    ]
+    if any(c not in ("", "identity") for c in codings):
+        return "compressed (its Content-Encoding is not identity)"  # the server's text not repeated
+    transfer = [
+        token.strip().lower()
+        for key, value in headers
+        if key.lower() == "transfer-encoding"
+        for token in value.split(",")
+    ]
+    if transfer and transfer != ["chunked"]:
+        return "sent with a transfer coding the broker does not decode"
+    content_type = next((v for k, v in headers if k.lower() == "content-type"), "")
+    if COMPRESSED_TYPES.match(content_type.strip().lower()) or COMPRESSED_MAGIC.match(body):
+        return "a compressed file"
+    return None
+
+
+def describe(err: BaseException) -> str:
+    """A description of a failure that does not repeat the exception's own text."""
+    if isinstance(err, ssl.SSLCertVerificationError):
+        return f"the server's certificate was not accepted: {err.verify_message}"
+    if isinstance(err, ssl.SSLError):
+        return f"TLS failed ({err.reason or type(err).__name__})"
+    if isinstance(err, TimeoutError | socket.timeout):
+        return "the connection timed out"
+    if isinstance(err, socket.gaierror):
+        return "the host name did not resolve"
+    if isinstance(err, ConnectionRefusedError):
+        return "the connection was refused"
+    if isinstance(err, OSError):
+        return f"the connection failed ({err.strerror or type(err).__name__})"
+    if isinstance(err, http.client.HTTPException):
+        return f"the server's answer was not valid HTTP ({type(err).__name__})"
+    if isinstance(err, StoreError):
+        return str(err)
+    if isinstance(err, tls_probe.ProbeError):
+        return str(err)
+    return f"unexpected error ({type(err).__name__})"
+
+
+def decode_input(message: str, encoding: str) -> bytes:
+    try:
+        if encoding == "utf-8":
+            return message.encode("utf-8")
+        if encoding == "base64":
+            return base64.b64decode(message, validate=True)
+        if encoding == "base64url":
+            return base64.urlsafe_b64decode(message + "=" * (-len(message) % 4))
+        if encoding == "hex":
+            return binascii.unhexlify(message)
+    except (ValueError, binascii.Error):
+        raise Refused("encoding", f"the message is not valid {encoding}") from None
+    raise Refused("encoding", "message_encoding should be utf-8, base64, base64url or hex")
+
+
+def encode_output(data: bytes, encoding: str) -> str:
+    if encoding == "hex":
+        return data.hex()
+    if encoding == "base64":
+        return base64.b64encode(data).decode("ascii")
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def key_bytes(value: str, key_encoding: str) -> bytes:
+    try:
+        if key_encoding == "base64":
+            return base64.b64decode(value.strip() + "=" * (-len(value.strip()) % 4))
+        if key_encoding == "hex":
+            return binascii.unhexlify(value.strip())
+    except (ValueError, binascii.Error):
+        raise Refused("key", f"the stored key is not valid {key_encoding}") from None
+    return value.encode("utf-8")
+
+
+def make_signature(
+    algorithm: str, value: str, key_encoding: str, data: bytes
+) -> tuple[bytes, bytes | None]:
+    """The signature or MAC, and for a signature the public key (raw bytes)."""
+    if algorithm in ("hmac-sha256", "hmac-sha512"):
+        digest = hashlib.sha256 if algorithm == "hmac-sha256" else hashlib.sha512
+        return hmac.new(key_bytes(value, key_encoding), data, digest).digest(), None
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
+
+    kinds = {"ed25519": ed25519.Ed25519PrivateKey, "ml-dsa-65": mldsa.MLDSA65PrivateKey}
+    kind = kinds[algorithm]
+    try:
+        if value.lstrip().startswith("-----BEGIN"):
+            key = serialization.load_pem_private_key(value.encode("ascii"), password=None)
+        else:
+            if key_encoding == "utf-8":
+                raise Refused("key", f"store a PEM key for {algorithm}, or set key_encoding")
+            seed = key_bytes(value, key_encoding)
+            key = (
+                ed25519.Ed25519PrivateKey.from_private_bytes(seed)
+                if algorithm == "ed25519"
+                else mldsa.MLDSA65PrivateKey.from_seed_bytes(seed)
+            )
+    except Refused:
+        raise
+    except (ValueError, TypeError):
+        raise Refused("key", f"the stored value is not a {algorithm} private key") from None
+    if not isinstance(key, kind):
+        raise Refused("key", f"the stored value is not a {algorithm} private key")
+    return key.sign(data), key.public_key().public_bytes_raw()
+
+
+def new_value(length: int, alphabet: str) -> str:
+    raw = random.token_bytes(length)
+    if alphabet == "hex":
+        return raw.hex()
+    if alphabet == "base64url":
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    characters = string.ascii_letters + string.digits
+    count = math.ceil(length * 8 / math.log2(len(characters)))
+    return "".join(random.choice(characters) for _ in range(count))
