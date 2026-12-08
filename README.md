@@ -24,6 +24,17 @@ another repository:
 [#24](https://github.com/family-digital/launchpad-tracker/pull/24) and
 [#26](https://github.com/family-digital/launchpad-tracker/pull/26).
 
+**See it.** [The demo](demo/README.md) runs the real broker in a throwaway folder, with an MCP
+client in the agent's place: a local backend receives the real token, the agent gets the
+backend's echo back with the token redacted, a call the policy does not allow is refused, and the
+token is checked to appear in nothing the agent could read. On macOS or Linux, with
+[uv](https://docs.astral.sh/uv/) and a clone:
+
+```sh
+uv sync --locked
+uv run python demo/demo.py
+```
+
 ```text
 agent ──"GET https://api.acme.example/v1/items, Authorization: Bearer {{secret:ACME_TOKEN}}"──▶ broker
 broker: https? host allowed for ACME_TOKEN? GET allowed? header:Authorization allowed? public address?
