@@ -51,7 +51,8 @@ def leaked(result: Any, value: str) -> bool:
 def test_a_value_written_to_one_host_and_read_from_another_is_redacted(setup, values) -> None:
     """Was a hole: only values allowed for the answering host were redacted, so a value written
     through one host (an allowed body placement) and read back through another host the policy
-    lets the agent call came back in clear."""
+    lets the agent call came back in clear. Since 2026-12-08 such an answer is withheld whole
+    (it holds a value the call did not send; see test_review_findings.py, R5)."""
     backend = setup.backend
     tag = secrets.token_hex(4)
     setup.broker.http_request(
@@ -64,7 +65,8 @@ def test_a_value_written_to_one_host_and_read_from_another_is_redacted(setup, va
         "GET", backend.url(f"/fetch?id={tag}", host="other.example.test")
     )
     assert any(r["body"] == values["BODY_PASS"] for r in backend.seen)  # the backend got it
-    assert result["body"] == "[REDACTED:BODY_PASS]"
+    assert result["body"] is None
+    assert "BODY_PASS" in result["body_withheld"]
     assert not leaked(result, values["BODY_PASS"])
 
 

@@ -28,7 +28,7 @@ from secret_broker.audit import (
     show,
     verify,
 )
-from secret_broker.broker import BrokerError
+from secret_broker.broker import Broker, BrokerError
 from secret_broker.redact import forms
 from tests.test_mcp_server import broker_env, cli
 
@@ -482,11 +482,15 @@ def test_a_call_whose_line_cannot_be_written_says_it_went_through_and_the_next_w
 
 
 def test_a_value_in_a_field_from_a_backend_never_reaches_the_log(
-    make_broker, backend, values
+    make_broker, backend, values, monkeypatch
 ) -> None:
     """Defence in depth for the review of 2026-12-08, R3: with a wildcard host, a backend's
     redirect to https://<value>.evil.example.test/ made the next hop's host, lowercased, the audit
-    line's `host`. Every field of a line goes through the call's redactor, like the answer."""
+    line's `host`. Every field of a line goes through the call's redactor, like the answer.
+
+    The broker now refuses such a redirect before resolving it (test_review_findings.py, R3); the
+    check is switched off here so this test still shows the log's own redaction."""
+    monkeypatch.setattr(Broker, "_check_location", staticmethod(lambda *args: None))
     port = backend.port
     setup = make_broker(
         secrets={

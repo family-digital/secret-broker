@@ -21,6 +21,7 @@ import ssl
 import string
 import threading
 import time
+import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -92,10 +93,14 @@ COMPRESSED_MAGIC = re.compile(
     rb"|\x28\xb5\x2f\xfd"  # zstd
     rb"|7z\xbc\xaf\x27\x1c"  # 7z
     rb"|Rar!\x1a\x07"  # rar
-    rb"|\x1f\x9d)"  # compress
+    rb"|\x1f\x9d"  # compress
+    rb"|\x04\x22\x4d\x18|\x02\x21\x4c\x18"  # lz4: frame, legacy
+    rb"|\xff\x06\x00\x00sNaPpY)"  # snappy, framed
 )
 MAX_MESSAGE_BYTES = 1024 * 1024
 MIN_VALUE_LENGTH = 8
+BASE64_STANDARD = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+BASE64_URLSAFE = re.compile(r"[A-Za-z0-9_-]*={0,2}")
 
 
 class BrokerError(Exception):
@@ -234,6 +239,8 @@ class _Call:
         self.method: str | None = None
         self.status: int | None = None
         self.redactor: Redactor = EMPTY
+        # Values an output held that the call did not send: that output is withheld.
+        self.withheld: set[str] = set()
 
 
 class Broker:
@@ -279,20 +286,24 @@ class Broker:
             raise BrokerError(str(err)) from None
         except Refused as err:
             self._count(call.secrets, refused=True)
+            message = self._message(call, err.message)
             written = self._record(call, tool, "refused", reason=err.code)
-            raise BrokerError(call.redactor.text(err.message) + _unlogged(written)) from None
+            raise BrokerError(message + _unlogged(written)) from None
         except net.AddressRefused as err:
             self._count(call.secrets, refused=True)
+            message = self._message(call, str(err))
             written = self._record(call, tool, "refused", reason=err.code)
-            raise BrokerError(call.redactor.text(str(err)) + _unlogged(written)) from None
+            raise BrokerError(message + _unlogged(written)) from None
         except BrokerError:
             raise
         except Exception as err:  # every other failure, described without its own text
+            message = self._message(call, describe(err))
             written = self._record(call, tool, "error", reason=type(err).__name__)
-            raise BrokerError(call.redactor.text(describe(err)) + _unlogged(written)) from None
+            raise BrokerError(message + _unlogged(written)) from None
         else:
             self._count(call.secrets, refused=False)
-            if not self._record(call, tool, "ok", status=call.status):
+            reason = "foreign-value" if call.withheld else None
+            if not self._record(call, tool, "ok", status=call.status, reason=reason):
                 done = f"the backend answered {call.status}" if call.status else "it was done"
                 raise BrokerError(
                     f"the {tool} call went through ({done}), but its audit line could not be "
@@ -304,7 +315,7 @@ class Broker:
     def _where(call: _Call) -> dict[str, Any]:
         return {
             "caller": call.caller,
-            "secrets": call.secrets,
+            "secrets": sorted(set(call.secrets) | call.withheld),
             "host": call.host,
             "method": call.method,
         }
@@ -362,6 +373,8 @@ class Broker:
         now = datetime.now(UTC).isoformat(timespec="seconds")
         with self._lock:
             for name in names:
+                if name not in self.policy.secrets:  # never a row for a caller's made-up name
+                    continue
                 usage = self._usage[name]
                 usage["refused" if refused else "calls"] += 1
                 if not refused:
@@ -372,6 +385,47 @@ class Broker:
         if caller is None:
             raise Refused("no-caller", "the call came with no caller")
         return caller
+
+    def _message(self, call: _Call, text: str) -> str:
+        """An error message for the caller, redacted; withheld if it held a value the call did
+        not send, since a redacted copy would tell the caller which text matched (limit 7)."""
+        held = call.redactor.names_in(text.encode("utf-8", errors="surrogatepass"))
+        foreign = held - set(call.secrets)
+        if not foreign:
+            return call.redactor.text(text)
+        call.withheld |= foreign
+        for name in foreign:
+            self._try_rate(self.policy.secrets[name])
+        return "the error message held a stored value this call did not send, so it is withheld"
+
+    def _withhold(self, call: _Call, redactor: Redactor) -> set[str]:
+        """The values an output held (as redaction found them) that the call did not send.
+
+        Such an output is withheld whole by the caller of this method: a redacted copy would show
+        which text matched, so one echo of many guesses would test them all. Each such output
+        takes one call from that secret's rate limit, and past the limit the call is refused.
+        """
+        foreign = redactor.matched - set(call.secrets)
+        if not foreign:
+            return foreign
+        call.withheld |= foreign
+        over = sorted(name for name in foreign if not self._try_rate(self.policy.secrets[name]))
+        if over:
+            raise Refused(
+                "rate-limit",
+                f"{self._shown(set(over))} is over its rate limit: the answer held its stored "
+                "value, which this call did not send",
+            )
+        return foreign
+
+    def _shown(self, names: set[str]) -> str:
+        """The secrets named to the caller: only those it may use; a caller limited to some
+        secrets is not told the others' names."""
+        caller = callers.current.get() or self.default_caller
+        mine = sorted(n for n in names if caller is not None and caller.may_use(n))
+        if len(mine) < len(names):
+            mine.append("another stored value")
+        return ", ".join(mine)
 
     def _secret(self, name: str) -> SecretPolicy:
         caller = self._caller()
@@ -388,9 +442,16 @@ class Broker:
         return secret
 
     def _take_rate(self, secret: SecretPolicy) -> None:
+        if not self._try_rate(secret):
+            raise Refused(
+                "rate-limit", f"{secret.name} is over its rate limit ({secret.rate_limit})"
+            )
+
+    def _try_rate(self, secret: SecretPolicy) -> bool:
+        """Take one call from the secret's rate limit; False if none is left."""
         rate = secret.rate()
         if rate is None:
-            return
+            return True
         count, window = rate
         now = self.clock()
         with self._lock:
@@ -398,10 +459,9 @@ class Broker:
             while recent and recent[0] <= now - window:
                 recent.popleft()
             if len(recent) >= count:
-                raise Refused(
-                    "rate-limit", f"{secret.name} is over its rate limit ({secret.rate_limit})"
-                )
+                return False
             recent.append(now)
+            return True
 
     def _load(self, secret: SecretPolicy) -> str:
         value = self.stores.for_secret(secret).get(secret)
@@ -418,7 +478,11 @@ class Broker:
         """The values to redact from an answer: those sent, and every other value the policy
         names. Any host may hold any of them and send it back: a value written to one host by one
         request can be read back from the same or another host by a later request, and a key
-        shared with a partner (a webhook secret) may be in the partner's answers."""
+        shared with a partner (a webhook secret) may be in the partner's answers.
+
+        Every value is read afresh for each call, never cached (decision of 2026-12-08), and one
+        that cannot be read, or is shorter than MIN_VALUE_LENGTH, stops the call before anything
+        is sent: redacting a short value would make each answer test thousands of guesses."""
         watched = dict(values)
         for secret in self.policy.secrets.values():
             if secret.name in watched:
@@ -430,8 +494,16 @@ class Broker:
                     "redaction",
                     f"{secret.name} could not be read, so the answer could not be checked for it",
                 ) from None
-            if value:
-                watched[secret.name] = value
+            if not value:
+                continue
+            if len(value) < MIN_VALUE_LENGTH:
+                raise Refused(
+                    "short-value",
+                    f"{secret.name}'s stored value is shorter than {MIN_VALUE_LENGTH} characters, "
+                    "so answers cannot be checked for it without letting a caller test guesses; "
+                    f"replace it, or remove {secret.name} from the policy",
+                )
+            watched[secret.name] = value
         return watched
 
     def _confirmed(self, question: Question | None, answer: Answer | None) -> None:
@@ -534,7 +606,9 @@ class Broker:
             for key, value in headers.items():
                 filled = fill(value, lambda v: v)
                 if any(c in filled for c in "\r\n\0"):
-                    raise Refused("header", f"the {key} header would hold a line break")
+                    # Not naming the header: once the values are loaded, a message repeating
+                    # the caller's text would be redacted, which would confirm a guess.
+                    raise Refused("header", "a header value would hold a line break")
                 sent_headers.append((key, filled))
             data = None
             if body is not None:
@@ -546,6 +620,9 @@ class Broker:
                     data = fill(body, lambda v: v)
             payload = data.encode("utf-8") if data is not None else None
 
+            # What a redirect sends again: every header, and the body when the hop keeps it.
+            in_headers = {n for v in headers.values() for n in self._placeholders(v)}
+            in_body = set(self._placeholders(body)) if body is not None else set()
             redirects: list[dict[str, Any]] = []
             refused_redirect = None
             refused_location = None
@@ -581,16 +658,22 @@ class Broker:
                     break
                 next_url = urljoin(current_url, location)
                 try:
-                    host, port, method, target, payload, addresses = self._redirect(
-                        next_url, raw.status, method, payload, secrets
-                    )
+                    # Before anything is resolved or sent: a Location holding a stored value is
+                    # not followed (its host would go to the DNS resolver and the audit log, its
+                    # path or query to the server, where the policy never placed the value).
+                    self._check_location(redactor, location, next_url)
+                    hop = self._redirect(next_url, raw.status, method, payload, secrets)
+                    # Every hop that sends a secret again takes one call from its rate limit.
+                    for name in sorted(in_headers | (in_body if hop[4] is not None else set())):
+                        self._take_rate(secrets[name])
                 except (Refused, net.AddressRefused) as err:
                     refused_redirect = getattr(err, "message", None) or str(err)
                     refused_location = location
                     break
                 redirects.append({"status": raw.status, "location": redactor.wire(location)})
                 current_url = next_url
-                call.host = host
+                host, port, method, target, payload, addresses = hop
+                call.host = host  # checked above: it holds no stored value
 
             result = self._response(raw, redactor, limit)
             result["secrets_used"] = names
@@ -600,7 +683,31 @@ class Broker:
                 # would escape the exact-match redaction); the Location is shown as sent.
                 result["redirect_not_followed"] = redactor.text(refused_redirect)
                 result["redirect_location"] = redactor.wire(refused_location or "")
-            return redactor.any(result)  # type: ignore[return-value]
+            result = redactor.any(result)  # type: ignore[assignment]
+            foreign = self._withhold(call, redactor)
+            if foreign:
+                return {
+                    "status": result["status"],
+                    "reason": "",
+                    "headers": {},
+                    "tls": result["tls"],
+                    "body": None,
+                    "body_withheld": withheld_note("answer", self._shown(foreign)),
+                    "secrets_used": names,
+                    "redirects": [],
+                }
+            return result
+
+    @staticmethod
+    def _check_location(redactor: Redactor, location: str, url: str) -> None:
+        """Refuse a redirect whose Location holds a stored value, or whose host is not a plain
+        host name or address (a value could hide there in an encoding redaction does not know)."""
+        host = (urlsplit(url).hostname or "").lower()
+        texts = (redactor.wire_bytes(location), url.encode("utf-8", "surrogatepass"), host.encode())
+        if any(redactor.names_in(text) for text in texts):
+            raise Refused("redirect", "the redirect URL holds a stored value")
+        if not (HOST.match(host) and not host.startswith("*")) and not net.is_address(host):
+            raise Refused("redirect", "the redirect's host is not a plain host name or address")
 
     def question_for_http(
         self,
@@ -845,7 +952,8 @@ class Broker:
         confirmation: Answer | None = None,
     ) -> dict[str, Any]:
         with self._call("sign") as call:
-            call.secrets = [secret]
+            # Only a name the policy holds reaches the usage table and the audit line (R11).
+            call.secrets = [secret] if secret in self.policy.secrets else []
             policy, algorithm, data, question = self._plan_sign(
                 secret, algorithm, message, message_encoding, output_encoding
             )
@@ -921,7 +1029,7 @@ class Broker:
         confirmation: Answer | None = None,
     ) -> dict[str, Any]:
         with self._call("generate_secret") as call, self._generate_lock:
-            call.secrets = [name]
+            call.secrets = [name] if name in self.policy.secrets else []
             policy, question = self._plan_generate(name, length, alphabet)
             self._confirmed(question, confirmation)
             store = self.stores.for_secret(policy)
@@ -991,16 +1099,28 @@ class Broker:
             if not self.policy.any_host_allowed(host, port):
                 raise Refused("host-not-allowed", f"{host}:{port} is not in the policy")
             addresses = net.resolve_checked(self.policy, host, port, self.resolver)
+            # The server's answer (certificate names, error text) is redacted like any other;
+            # the host is the caller's own text and is returned as given, never run through
+            # redaction, which would tell the caller whether it was a stored value.
+            redactor = Redactor(self._watch({}))
+            call.redactor = redactor
             timeout = self.policy.timeout_seconds
             result: dict[str, Any] = {"host": host, "port": port, "address": addresses[0]}
             try:
-                result["probe"] = tls_probe.probe(host, addresses[0], port, timeout).as_dict()
-            except (OSError, tls_probe.ProbeError) as err:
-                result["probe"] = {"error": describe(err)}
-            result["handshake"] = handshake(
-                host, port, addresses, net.tls_context(self.policy), timeout
-            )
-            return result
+                probe: dict[str, Any] = tls_probe.probe(host, addresses[0], port, timeout).as_dict()
+            except Exception as err:  # the probe is best effort: described, never passed through
+                probe = {"error": describe(err)}
+            answer = {
+                "probe": redactor.any(probe),
+                "handshake": redactor.any(
+                    handshake(host, port, addresses, net.tls_context(self.policy), timeout)
+                ),
+            }
+            foreign = self._withhold(call, redactor)
+            if foreign:
+                result["withheld"] = withheld_note("server's answer", self._shown(foreign))
+                return result
+            return result | answer
 
 
 def handshake(
@@ -1068,6 +1188,13 @@ SIGNATURE_OIDS = {
 }
 
 
+def withheld_note(what: str, names: str) -> str:
+    return (
+        f"the {what} held the stored value of {names}, which this call did not send; it is "
+        "withheld whole, since a redacted copy would show which text matched"
+    )
+
+
 def compressed(headers: list[tuple[str, str]], body: bytes) -> str | None:
     """Why a body cannot be checked for values, or None when it can.
 
@@ -1092,9 +1219,27 @@ def compressed(headers: list[tuple[str, str]], body: bytes) -> str | None:
     if transfer and transfer != ["chunked"]:
         return "sent with a transfer coding the broker does not decode"
     content_type = next((v for k, v in headers if k.lower() == "content-type"), "")
-    if COMPRESSED_TYPES.match(content_type.strip().lower()) or COMPRESSED_MAGIC.match(body):
+    if (
+        COMPRESSED_TYPES.match(content_type.strip().lower())
+        or COMPRESSED_MAGIC.match(body)
+        or zlib_stream(body)
+    ):
         return "a compressed file"
     return None
+
+
+def zlib_stream(body: bytes) -> bool:
+    """Whether the body starts with a zlib stream (RFC 1950): a valid two-byte header, then deflate
+    data that decodes without error to some output, whether or not it reaches its end (a stream
+    cut short still hides what it holds). Text that happens to start with a valid header (such as
+    "x^" or "80") almost never decodes: 1 of 3,000 random 8-word sentences did, none longer. A
+    stream that needs a preset dictionary fails to decode, and is not recognized."""
+    if len(body) < 3 or body[0] & 0x0F != 8 or body[0] >> 4 > 7 or int.from_bytes(body[:2]) % 31:
+        return False
+    try:
+        return bool(zlib.decompressobj().decompress(body, 1 << 20))  # at most 1 MiB out
+    except zlib.error:
+        return False
 
 
 def describe(err: BaseException) -> str:
@@ -1127,7 +1272,10 @@ def decode_input(message: str, encoding: str) -> bytes:
         if encoding == "base64":
             return base64.b64decode(message, validate=True)
         if encoding == "base64url":
-            return base64.urlsafe_b64decode(message + "=" * (-len(message) % 4))
+            if not BASE64_URLSAFE.fullmatch(message):  # never drop a character silently
+                raise ValueError(encoding)
+            data = message.rstrip("=")
+            return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
         if encoding == "hex":
             return binascii.unhexlify(message)
     except (ValueError, binascii.Error):
@@ -1143,10 +1291,21 @@ def encode_output(data: bytes, encoding: str) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
+def base64_either(text: str) -> bytes:
+    """Standard or URL-safe base64 (not both in one text), padded or not; anything else is a
+    ValueError, never a character dropped."""
+    if BASE64_URLSAFE.fullmatch(text):
+        text = text.replace("-", "+").replace("_", "/")
+    elif not BASE64_STANDARD.fullmatch(text):
+        raise ValueError("not base64")
+    data = text.rstrip("=")
+    return base64.b64decode(data + "=" * (-len(data) % 4), validate=True)
+
+
 def key_bytes(value: str, key_encoding: str) -> bytes:
     try:
         if key_encoding == "base64":
-            return base64.b64decode(value.strip() + "=" * (-len(value.strip()) % 4))
+            return base64_either("".join(value.split()))  # a key may be wrapped over lines
         if key_encoding == "hex":
             return binascii.unhexlify(value.strip())
     except (ValueError, binascii.Error):

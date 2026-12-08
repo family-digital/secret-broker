@@ -244,11 +244,12 @@ def test_a_303_after_post_becomes_a_get_without_the_body(setup) -> None:
     assert setup.backend.last["body"] == ""
 
 
-def test_a_location_that_echoes_the_secret_is_redacted(setup, values) -> None:
+def test_a_location_that_echoes_the_secret_is_redacted_and_not_followed(setup, values) -> None:
     result = setup.broker.http_request(
         "GET", setup.backend.url("/redirect-echo"), headers={"X-Api-Key": "{{secret:API_TOKEN}}"}
     )
-    assert result["redirects"][0]["location"].startswith("/echo?seen=[REDACTED:API_TOKEN]")
+    assert result["redirects"] == []
+    assert result["redirect_location"].startswith("/echo?seen=[REDACTED:API_TOKEN]")
     assert values["API_TOKEN"] not in json.dumps(result)
 
 
@@ -293,10 +294,12 @@ def test_compressed_bodies_are_withheld(setup, values) -> None:
     assert setup.backend.last["headers"]["accept-encoding"] == "identity"
 
 
-def test_values_the_host_may_hold_are_redacted_even_when_not_sent(setup, values) -> None:
-    """A value written to a host by one request and read back by another is still redacted."""
+def test_values_the_host_may_hold_are_withheld_even_when_not_sent(setup, values) -> None:
+    """A value written to a host by one request and read back by another never comes back: the
+    answer holds a value this call did not send, so it is withheld whole."""
     literal = quote(values["API_TOKEN"], safe="")
     result = setup.broker.http_request("GET", setup.backend.url(f"/echo-encodings?key={literal}"))
     assert result["secrets_used"] == []
     assert values["API_TOKEN"] not in json.dumps(result)
-    assert json.loads(result["body"])["raw"] == "[REDACTED:API_TOKEN]"
+    assert result["body"] is None
+    assert "API_TOKEN" in result["body_withheld"]

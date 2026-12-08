@@ -246,7 +246,9 @@ class AwsSecretsManagerStore:
             try:
                 import boto3
             except ImportError:
-                raise StoreError("the aws store needs boto3: install secret-broker[aws]") from None
+                raise StoreError(
+                    "the aws store needs boto3: install with `sh install.sh --aws`"
+                ) from None
             session = boto3.Session(profile_name=self.profile, region_name=self.region)
             self._client = session.client("secretsmanager")
         return self._client

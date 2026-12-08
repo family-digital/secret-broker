@@ -30,10 +30,10 @@ secret's authority there.
 | Tool | What it does | Returns a value? |
 |---|---|---|
 | `list_secrets` | Names, descriptions, allowed hosts, methods and placements, and usage counts | No |
-| `http_request` | Sends an HTTPS request with `{{secret:NAME}}` placeholders filled in, if the policy allows each one there | No: every copy of every stored value is redacted, and compressed bodies are withheld |
+| `http_request` | Sends an HTTPS request with `{{secret:NAME}}` placeholders filled in, if the policy allows each one there | No: every copy of every stored value is redacted, compressed bodies are withheld, and an answer that holds a value the request did not send is withheld whole |
 | `sign` | HMAC-SHA-256/512, Ed25519 or ML-DSA-65 over bytes you supply, with a stored key the policy lets sign | No: the signature, and for Ed25519/ML-DSA the public key |
 | `generate_secret` | Creates a random value for a secret the policy declares with `allow_generate`, straight into the store | No: only the name |
-| `tls_info` | For a host in the policy: the TLS version and key-exchange group it negotiates, whether it picks the post-quantum hybrid `X25519MLKEM768` when offered, and its certificate | No secrets involved |
+| `tls_info` | For a host in the policy: the TLS version and key-exchange group it negotiates, whether it picks the post-quantum hybrid `X25519MLKEM768` when offered, and its certificate | No: it sends no secret, and its answer is checked like `http_request`'s |
 
 There is deliberately **no tool to enter or read a value**. A value typed into a conversation has
 already reached the model's provider, the harness and its logs; `secret-broker set` reads it from a
@@ -112,7 +112,7 @@ A TOML file with no values in it, `~/.config/secret-broker/policy.toml` (or
 | `confirm` | When to ask the person before a call that uses it: `never` (default), `writes` (a request with `POST`, `PUT`, `PATCH` or `DELETE`, a signature, or generating the value) or `always`. See [Confirmation by the person](#confirmation-by-the-person) |
 | `rate_limit` | e.g. `60/minute`, per broker process |
 | `sign` | Signing algorithms it may be used for: `hmac-sha256`, `hmac-sha512`, `ed25519`, `ml-dsa-65` |
-| `key_encoding` | How a signing key is stored: `utf-8` (default), `base64`, `hex` (raw seeds), or PEM |
+| `key_encoding` | How a signing key is stored: `utf-8` (default), `base64` (standard or URL-safe, padded or not; a key that is neither is refused), `hex` (raw seeds), or PEM |
 | `allow_generate` | The agent may create its value with `generate_secret` (once; never replace it) |
 | `store` | `keychain`, `file` or `aws`; default from `[store]` |
 | `aws_secret_id`, `aws_json_key` | For the `aws` store: the AWS secret, and a key in its JSON |
@@ -197,9 +197,10 @@ is asked only about secrets its token may use.
 | `aws` | AWS Secrets Manager, read when a request needs it, with the credentials of whoever runs the broker | Read-only from the broker; install with `sh install.sh --aws` |
 
 A value is read from its store for one tool call and not kept afterwards (Python cannot promise to
-wipe memory; see the threat model). To check an answer, `http_request` reads every value the
-policy names, not only those it sends: with the `aws` store, that is one Secrets Manager read per
-secret per request.
+wipe memory; see the threat model). To check an answer, `http_request` and `tls_info` read
+every value the policy names, not only those they send: with the `aws` store, that is one Secrets
+Manager read per secret per call, never cached, and a value that cannot be read, or is shorter than
+8 characters, stops the call.
 
 ## HTTP callers
 

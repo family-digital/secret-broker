@@ -134,33 +134,55 @@ def read_answer(sock: socket.socket) -> tuple[int, bytes]:
                 return content_type, buffer[:need]
 
 
+class _Reader:
+    """Reads a TLS message front to back; running past its end is a ProbeError."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.pos = 0
+
+    def take(self, n: int) -> bytes:
+        if n < 0 or self.pos + n > len(self.data):
+            raise ProbeError("the server's ServerHello is shorter than its fields say")
+        piece = self.data[self.pos : self.pos + n]
+        self.pos += n
+        return piece
+
+    def u8(self) -> int:
+        return self.take(1)[0]
+
+    def u16(self) -> int:
+        return int.from_bytes(self.take(2), "big")
+
+    def left(self) -> int:
+        return len(self.data) - self.pos
+
+
 def parse_answer(content_type: int, message: bytes) -> ProbeResult:
     offered = [GROUPS[g] for g in OFFERED]
     if content_type == 21:
         level, description = (message + b"\0\0")[:2]
         return ProbeResult(offered, "alert", alert=f"level {level}, description {description}")
-    if message[0] != 2:
+    header = _Reader(message)
+    if header.u8() != 2:
         raise ProbeError("the server did not answer with a ServerHello")
-    body = message[4:]
-    legacy_version = struct.unpack("!H", body[0:2])[0]
-    random_bytes = body[2:34]
-    sid_len = body[34]
-    pos = 35 + sid_len
-    cipher = struct.unpack("!H", body[pos : pos + 2])[0]
-    pos += 3  # cipher suite and compression method
+    body = _Reader(header.take(int.from_bytes(header.take(3), "big")))
+    legacy_version = body.u16()
+    random_bytes = body.take(32)
+    body.take(body.u8())  # session id
+    cipher = body.u16()
+    body.u8()  # compression method
     version = VERSIONS.get(legacy_version, hex(legacy_version))
     group = None
-    if pos + 2 <= len(body):
-        end = pos + 2 + struct.unpack("!H", body[pos : pos + 2])[0]
-        pos += 2
-        while pos + 4 <= end:
-            kind, length = struct.unpack("!HH", body[pos : pos + 4])
-            data = body[pos + 4 : pos + 4 + length]
-            if kind == 0x002B and length == 2:
-                version = VERSIONS.get(struct.unpack("!H", data)[0], data.hex())
-            elif kind == 0x0033 and length >= 2:
-                group = struct.unpack("!H", data[:2])[0]
-            pos += 4 + length
+    if body.left():
+        extensions = _Reader(body.take(body.u16()))
+        while extensions.left():
+            kind = extensions.u16()
+            data = _Reader(extensions.take(extensions.u16()))
+            if kind == 0x002B and data.left() == 2:
+                version = VERSIONS.get(data.u16(), data.data.hex())
+            elif kind == 0x0033 and data.left() >= 2:
+                group = data.u16()
     if version != "TLSv1.3":
         return ProbeResult(offered, "tls12_or_older", version=version)
     answer = "hello_retry_request" if random_bytes == HRR_RANDOM else "server_hello"

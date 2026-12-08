@@ -20,20 +20,43 @@ from secret_broker.policy import Policy
 Resolver = Callable[[str, int], list[str]]
 Address = ipaddress.IPv4Address | ipaddress.IPv6Address
 
-# Addresses of cloud instance metadata services. Reaching one needs the policy to name the exact
-# address; a network that merely contains it is not enough.
+# Addresses of cloud metadata and credential services. Reaching one needs the policy to name the
+# exact address; a network that merely contains it is not enough. Each verified 2026-12-08:
 METADATA = frozenset(
     ipaddress.ip_address(a)
     for a in (
+        # EC2 instance metadata, IPv4 and IPv6; also Azure IMDS, Compute Engine, OCI (IPv4).
+        # https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html
         "169.254.169.254",
-        "169.254.170.2",
         "fd00:ec2::254",
+        # ECS task credentials and task metadata.
+        # https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html
+        "169.254.170.2",
+        # EKS Pod Identity Agent, IPv4 and IPv6: hands out a pod's AWS credentials.
+        # https://docs.aws.amazon.com/eks/latest/userguide/pod-id-agent-setup.html
+        "169.254.170.23",
+        "fd00:ec2::23",
+        # Compute Engine metadata on IPv6-only instances.
+        # https://docs.cloud.google.com/compute/docs/metadata/querying-metadata
+        "fd20:ce::254",
+        # OCI instance metadata on IPv6-only VNICs.
+        # https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/gettingmetadata.htm
+        "fd00:c1::a9fe:a9fe",
+        # Alibaba Cloud ECS metadata.
+        # https://www.alibabacloud.com/help/en/ecs/user-guide/view-instance-metadata
         "100.100.100.200",  # leak-check: allow-pattern (a metadata service address)
+        # Azure's WireServer, which talks to the VM agent: a public address, so without this
+        # entry it would count as public.
+        # https://learn.microsoft.com/en-us/azure/virtual-network/what-is-ip-address-168-63-129-16
+        "168.63.129.16",  # leak-check: allow-pattern (a platform service address)
     )
 )
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
 # IPv4-compatible IPv6 addresses (deprecated, ::a.b.c.d), which Python counts as global.
 IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
+# IPv4-translated IPv6 addresses (SIIT, RFC 2765: ::ffff:0:a.b.c.d), which Python counts as
+# global.
+IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
 # Ranges Python counts as global that name no one's machine on the internet: IPv6 site-local
 # (deprecated, but still routed inside some networks).
 NOT_PUBLIC = (ipaddress.ip_network("fec0::/10"),)
@@ -56,12 +79,16 @@ def system_resolver(host: str, port: int) -> list[str]:
 
 
 def embedded_ipv4(address: Address) -> Address:
-    """The IPv4 address inside an IPv6 one (mapped, compatible, NAT64, 6to4, Teredo), else the
-    address."""
+    """The IPv4 address inside an IPv6 one (mapped, compatible, translated, NAT64, 6to4, Teredo),
+    else the address."""
     if isinstance(address, ipaddress.IPv6Address):
         if address.ipv4_mapped:
             return address.ipv4_mapped
-        if address in NAT64 or (address in IPV4_COMPATIBLE and int(address) > 1):
+        if (
+            address in NAT64
+            or address in IPV4_TRANSLATED
+            or (address in IPV4_COMPATIBLE and int(address) > 1)
+        ):
             return ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
         if address.sixtofour:
             return address.sixtofour
@@ -90,6 +117,20 @@ def address_allowed(policy: Policy, host: str, port: int, address: Address) -> b
     host = host.lower().rstrip(".")
     named = any(n == host or (n.startswith("*.") and host.endswith(n[1:])) for n in names)
     return named or any(inner in n or address in n for n in networks)
+
+
+def is_address(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
+def host_header(host: str, port: int) -> str:
+    """The Host header for host and port: an IPv6 address in brackets (RFC 9110, 7.2)."""
+    name = f"[{host}]" if ":" in host else host
+    return name if port == 443 else f"{name}:{port}"
 
 
 def _network_like(entry: str) -> bool:
@@ -196,7 +237,7 @@ def send(
     conn = PinnedHTTPSConnection(host, port, addresses, context, timeout)
     try:
         conn.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
-        conn.putheader("Host", host if port == 443 else f"{host}:{port}")
+        conn.putheader("Host", host_header(host, port))
         conn.putheader("Accept-Encoding", "identity")
         for name, value in headers:
             conn.putheader(name, value)

@@ -56,14 +56,16 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
 
 2. **Redaction covers the encodings listed below, not every transformation.** A backend that
    echoes a value split into pieces (for example half in one JSON field and half in another),
-   reversed, in mixed case, as numeric HTML entities, in a character encoding not listed below,
-   encoded twice, encrypted, or compressed in a format the broker does not recognize, can leak it.
-   The broker asks for an uncompressed answer and withholds a body that comes back compressed
-   anyway: any `Content-Encoding` other than identity (every header and every token), any
-   `Transfer-Encoding` other than chunked, and a gzip, zip, bzip2, xz, zstd, 7z, rar or compress
-   file recognized by its content type or its first bytes. A compressed stream with no header
-   (raw deflate, brotli) sent as plain binary is not recognized. A test documents the split-value
-   case as a known limit.
+   reversed, in mixed case, in a character encoding not listed below, encoded twice, encrypted, or
+   compressed in a format the broker does not recognize, can leak it. The broker asks for an
+   uncompressed answer and withholds a body that comes back compressed anyway: any
+   `Content-Encoding` other than identity (every header and every token), any `Transfer-Encoding`
+   other than chunked, a gzip, zip, bzip2, xz, zstd, 7z, rar, compress, lz4 or framed snappy file
+   recognized by its content type or its first bytes, and a body that starts with a zlib stream (a
+   valid zlib header, then deflate data that decodes, even if cut short). Not recognized: raw
+   deflate or brotli sent as plain binary, a zlib stream that needs a preset dictionary, and a
+   compressed stream inside another file (the streams in a PDF or PNG, a part of a multipart body,
+   a file in a tar). A test documents the split-value case as a known limit.
 
 3. **The broker's host and operator see the values.** So does anyone who can read the store,
    attach a debugger, read swap or a core dump. Python cannot wipe a string from memory: a value is
@@ -109,14 +111,28 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
    for any message: for a webhook key, that is the power to forge webhooks to whoever trusts it.
    Allow `sign` only for keys whose signatures you would let the agent make.
 
-7. **Side channels are not addressed.** A backend whose answers or timing depend on a credential's
-   characters could, in principle, be used to learn them a little at a time. No ordinary API
-   behaves like this; the broker does nothing about it. Redaction itself is an oracle for whole
-   guesses: an agent that can make an allowed host echo text it chooses can send a guess and see
-   whether it comes back as `[REDACTED:NAME]`. It never confirms part of a value, so this matters
-   only for values a person could guess; so does a MAC or signature from `sign`, which lets anyone
-   test guesses of a weak key offline. Use random values (`generate_secret`, or the backend's own
-   generated tokens), not passwords.
+7. **Side channels are not addressed; redaction answers yes or no.** A backend whose answers or
+   timing depend on a credential's characters could, in principle, be used to learn them a little
+   at a time. No ordinary API behaves like this; the broker does nothing about it. Redaction itself
+   tells whether a guess was right: an agent that can make an allowed host echo text it chooses
+   can send guesses and see whether the answer held a stored value. Since the review of 2026-12-08
+   (R5) the broker keeps that to one yes or no per call:
+   - an answer (an `http_request` result, a `tls_info` result, an error message) that holds a
+     value the call did not send is withheld whole, never redacted in place, so it never shows
+     which of many guesses matched;
+   - each such answer takes one call from that secret's rate limit; past the limit the call is
+     refused;
+   - a stored value shorter than 8 characters stops every call until it is replaced or taken out
+     of the policy, since answers cannot be checked for it safely;
+   - once values are loaded, the broker's own messages never repeat the caller's text.
+
+   What is left: one call can carry as many guesses as fit in `max_response_bytes`, and a "no"
+   costs nothing (calls that send no secret have no rate limit), so an agent can split a list of
+   guesses in half each call and find a value that is in the list in a few dozen calls. It never
+   confirms part of a value, so this matters only for values a person could guess or that come
+   from a small set. A MAC or signature from `sign` likewise lets anyone test guesses of a weak key
+   offline. Use random values (`generate_secret`, or the backend's own generated tokens), not
+   passwords, and set a rate limit.
 
 8. **A wildcard host trusts every subdomain.** `*.example.com` lets a secret go to any name under
    `example.com`. Never use a wildcard on a domain where other people can get a subdomain (a
@@ -162,17 +178,17 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
 | Wildcard hosts refused over a public suffix: a single label, a country's shared second level, a short list of shared hosting domains | `*.com` or `*.github.io` letting a secret go to a name anyone can register | A shared domain not on the list (limit 8) |
 | Names in the policy matched to the end of the text; `policy add` writes only text that reads back as the same policy | A name with a trailing newline; a description with a control character making a policy the broker cannot start with | |
 | https only, certificate verified (system trust plus optional `ca_file`) | Sending a value in clear text or to an impostor | A trusted CA mis-issuing a certificate |
-| Resolve once, check every address, connect to the checked address (host name kept for TLS and Host) | Private, loopback, link-local, site-local, metadata and other non-public addresses, including IPv4 inside IPv6 (mapped, compatible, NAT64, 6to4, Teredo); DNS rebinding between check and connect; the same checks on every redirect | A public address that the policy allows but that forwards to something private; a network's own NAT64 prefix other than `64:ff9b::/96` |
-| Metadata addresses only when named exactly | A broad `allow_private` network that happens to contain `169.254.169.254` | A policy that names it on purpose |
-| Redirects followed only to https hosts every used secret may go to, with every hop checked; a refused redirect's reason never repeats the parsed host (it is shown as the redacted `Location`) | A backend bouncing a credential-bearing request to another host | A backend that itself forwards the credential |
-| Redaction of every value the policy names, in every answer of `http_request`, whatever host answers; a value that cannot be read stops the call | Echoes of a value, including one written to a host by one request and read back from the same or another host by a later one, and a shared key (a webhook secret) in a partner's answers | The transformations in limit 2 |
+| Resolve once, check every address, connect to the checked address (host name kept for TLS and Host) | Private, loopback, link-local, site-local, metadata and other non-public addresses, including IPv4 inside IPv6 (mapped, compatible, translated, NAT64, 6to4, Teredo); DNS rebinding between check and connect; the same checks on every redirect | A public address that the policy allows but that forwards to something private; a network's own NAT64 prefix other than `64:ff9b::/96` |
+| Metadata and credential service addresses only when named exactly: EC2, ECS, EKS Pod Identity, Compute Engine, OCI, Azure (its metadata service and WireServer) and Alibaba Cloud, IPv4 and IPv6, each checked against the cloud's documentation on 2026-12-08 (sources in `net.py`) | A broad `allow_private` network that happens to contain one, such as `169.254.0.0/16` | A policy that names one on purpose; other clouds' addresses (a private or link-local one is still refused unless `allow_private` holds it) |
+| Redirects followed only to https hosts every used secret may go to, with every hop checked; a `Location` that holds a stored value (in any form redaction knows), or whose host is not a plain host name or address, refused before it is resolved; each hop that sends a secret again takes one call from its rate limit; a refused redirect's reason never repeats the parsed host (it is shown as the redacted `Location`) | A backend bouncing a credential-bearing request to another host; a value in a redirect reaching the resolver, the next server or the audit log; redirects multiplying sends past the rate limit | A backend that itself forwards the credential |
+| Redaction of every value the policy names, in every answer of `http_request` and `tls_info` and every error message, whatever host answers; each value read afresh for each call, and one that cannot be read stops the call; an answer that holds a value the call did not send withheld whole, taking one call from that secret's rate limit | Echoes of a value, including one written to a host by one request and read back from the same or another host by a later one, and a shared key (a webhook secret) in a partner's answers; one echo testing many guesses | The transformations in limit 2; one yes or no per call (limit 7) |
 | Redaction before truncation, with a value that starts before the cut replaced whole | A value cut in half at the size limit | |
 | Response headers allow-listed; `Set-Cookie` and authorization headers never returned; header values and the reason phrase redacted as the bytes that came (so UTF-8 in a header is found) | Session cookies and credentials in headers | A backend putting them in the body (redacted only if they are stored values) |
-| Compressed bodies withheld (limit 2 lists what is recognized) | Values hidden from redaction by gzip or similar, however the answer labels it | A compressed stream with no header sent as plain binary |
-| Errors described by the broker in its own words, then redacted; exceptions never passed through | Values inside library error messages (for example an invalid header value) | |
+| Compressed bodies withheld (limit 2 lists what is recognized) | Values hidden from redaction by gzip, zlib or similar, however the answer labels it | Raw deflate or brotli sent as plain binary; a compressed stream inside another file |
+| Errors described by the broker in its own words, then redacted (withheld if they hold a value the call did not send); exceptions never passed through, the TLS probe's included | Values inside library error messages (for example an invalid header value) | |
 | Audit log (mode 0600) of callers, secret names, hosts, methods, statuses and reasons; every field redacted like an answer; a hash chain whose end is anchored in the keychain, written by every broker process in turn under a lock, rotated without deleting; a call whose line cannot be written is reported as done, and no call goes ahead until the log can be written | Knowing afterwards who used what where; a line changed, removed, inserted or cut off the end of the file, found by `audit verify`; a value in a field that came from a backend (a redirect's host) | Preventing misuse in the moment; whatever runs as the broker's OS account rewriting the file and the anchor together (limit 11) |
-| Rate limit per secret | Bulk misuse | A few harmful calls |
-| Values shorter than 8 characters refused | Guessable values, and over-broad redaction of short strings | A guessable value of 8 or more characters (limit 7) |
+| Rate limit per secret, counting each redirect hop that sends it again and each answer that holds it unsent | Bulk misuse | A few harmful calls; calls that send no secret |
+| Values shorter than 8 characters refused, both to send and to watch for (no call goes ahead while one is stored) | Guessable values, and over-broad redaction of short strings | A guessable value of 8 or more characters (limit 7) |
 | A query parameter that holds a secret may not hold `;` | Servers that also split a query on `;` receiving the secret as another parameter | |
 | `generate_secret` creates under a lock and never replaces a value | Two calls at once in one broker process | Two broker processes sharing one store at the same moment |
 | Secret names starting `__secret_broker` reserved | The encrypted file's own key, kept in the keychain, being named, sent or replaced as a secret | |
@@ -185,21 +201,35 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
 For each value the policy names, the broker replaces:
 
 - the value itself, upper-cased and lower-cased;
-- the value as a JSON string escapes it: with and without `\/`, with `<`, `>` and `&` written as
-  `\u003c`, `\u003e` and `\u0026` (as Go does), and with upper- or lower-case hex in `\u` escapes;
-- the value HTML-escaped (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#x27;` or `&#39;`);
+- the value as a JSON string writes it: each punctuation character as it is or as a `\u00XX`
+  escape (encoders differ: Go escapes `<>&`, ASP.NET Core also `+'"` and backtick), `/` also as
+  `\/`, `"` and `\` also as `\"` and `\\`, letters outside ASCII as they are or escaped, hex in
+  either case;
+- the value HTML-escaped: `&`, `<`, `>`, `"` and `'` as named, decimal or hex references (`&amp;`,
+  `&#34;`, `&#x27;`, `&apos;` and the like), the quotes also as they are, and every punctuation
+  character as a numeric reference;
 - its standard and URL-safe base64, with and without padding, and the part of its base64 that does
   not depend on surrounding bytes at each of the three byte offsets (so the value is found inside
   longer base64 text, such as an HTTP Basic credential `user:value`);
-- its URL encoding (`quote` with and without `/` kept, `quote_plus`, upper- or lower-case hex);
+- its URL encoding, each of ``~!*'()/:@$,;=+&?`` kept or percent-encoded (Python's `quote`,
+  JavaScript's `encodeURIComponent`, Java's `URLEncoder` and others differ), a space as `%20` or
+  `+`, hex in either case;
 - its hex, lower and upper case;
 - its bytes in UTF-16 (both byte orders) and, when it has letters outside ASCII, in ISO-8859-1;
 - when the value is itself base64 or hex text, the bytes it decodes to, and those bytes in either
   base64 alphabet and in hex (an API that takes base64 and serves the bytes).
 
-Longer matches are replaced first, in one pass, so overlapping encodings do not leave pieces.
-The tests in `tests/test_attacks.py` try each way out that the review of 2026-12-03 found, and
-each that was already closed.
+An encoder writes every occurrence of a character alike, so for each encoding the broker tries
+each spelling per distinct character: every combination when there are at most 64 (for values up
+to 256 characters), and past that the spellings common encoders use. A backend that mixes
+spellings beyond that can leak a value (limit 2).
+
+Longer matches are replaced first, in one pass, so overlapping encodings do not leave pieces. The
+forms are combined into one pattern shaped as a tree, so a scan costs about the same however many
+forms there are. The same forms are used to refuse a redirect whose `Location` holds a value, and
+to find an answer that holds a value the call did not send (limit 7). The tests in
+`tests/test_attacks.py` try each way out that the review of 2026-12-03 found, and each that was
+already closed; `tests/test_review_findings.py` does the same for the review of 2026-12-08.
 
 ## Supply chain
 
