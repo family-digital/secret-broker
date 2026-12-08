@@ -837,3 +837,15 @@ R1 to R15 are the findings of the maintainers' review of 2026-12-08, fixed in [l
   tells a reader that this word is on the list. Pull requests from forks and Dependabot's are
   checked without the list; `main` is checked with it after they merge.
 - **Reversible:** Yes: delete the secret and the job runs the pattern rules alone.
+
+### The name `secret-broker` is taken on PyPI: a release needs a name of its own first
+- **What:** The distribution name in `pyproject.toml`, `secret-broker`, belongs on PyPI to an
+  unrelated project (one release, 0.1.0; checked 2026-12-08 against PyPI's JSON API for that
+  name). The README's install section says that the broker is not on PyPI, that the package of
+  that name there is another project, and to install with `install.sh`. Before any release to a
+  package index, the broker needs a distribution name of its own there. `pyproject.toml`'s name
+  stays as it is for now: nothing is published, and `install.sh` builds from the clone.
+- **Why:** `pip install secret-broker` installs the other project, not this one. A reader who
+  guesses the usual install command should learn that from the README first, and a tool meant to
+  hold credentials should not share its install name with another.
+- **Reversible:** Yes.
