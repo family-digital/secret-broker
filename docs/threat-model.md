@@ -368,8 +368,8 @@ after install by someone with the account's access (limit 3).
 
 ## Reporting
 
-Report a problem privately, as the [security policy](../SECURITY.md) says: to the security
-mailbox it names or, once the repository is public, through GitHub's private vulnerability
-reporting (the **Security** tab, **Report a vulnerability**); never in a public issue. A way for a
+Report a problem privately, as the [security policy](../SECURITY.md) says: through GitHub's
+private vulnerability reporting (the **Security** tab, **Report a vulnerability**) or to the
+security mailbox it names; never in a public issue. A way for a
 value to reach a tool result, log line or error message is in scope, and so is a limit above that
 is worse than described.

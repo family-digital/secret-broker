@@ -2,11 +2,10 @@
 
 ## Reporting a problem
 
-Please report security problems privately. Write to security@familydigital.org, the security
-contact of Family Digital Foundation, which publishes this project. Once this repository is
-public, you can also use GitHub's private vulnerability reporting: open its **Security** tab and
-choose **Report a vulnerability**. Do not open a public issue, pull request or discussion for a
-security problem.
+Please report security problems privately through GitHub's private vulnerability reporting:
+open this repository's **Security** tab and choose **Report a vulnerability**. You can also write
+to security@familydigital.org, the security contact of Family Digital Foundation, which publishes
+this project. Do not open a public issue, pull request or discussion for a security problem.
 
 Useful things to include: what is affected (a tool, a command, the policy, a store, the audit log,
 the install), how to reproduce it, what an attacker gains, and any fix you have in mind. If the

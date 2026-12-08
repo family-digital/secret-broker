@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import anyio
 import anyio.lowlevel
@@ -13,10 +13,27 @@ from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.request_state import RequestStateSecurity
 from mcp_types import InputRequiredResult, ToolAnnotations
+from pydantic import ValidatorFunctionWrapHandler, WithJsonSchema, WrapValidator
 
 from secret_broker import __version__
 from secret_broker.broker import Answer, Broker, BrokerError, Question
 from secret_broker.confirm import Confirmations
+
+
+def _null_is_no_body(value: Any, handler: ValidatorFunctionWrapHandler) -> str | None:
+    return None if value is None else handler(value)
+
+
+# A request body, exactly as the agent wrote it. The MCP SDK parses a string argument that holds
+# JSON into what it spells unless the parameter is annotated `str` and nothing else: under
+# `str | None`, a JSON object or array body failed validation, and "null" became no body. So the
+# SDK sees `str`; null, or no body given, is still None (nothing sent, no Content-Length), and the
+# input schema still says a string or null.
+Body = Annotated[
+    str,
+    WrapValidator(_null_is_no_body),
+    WithJsonSchema({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+]
 
 INSTRUCTIONS = """\
 This server calls HTTPS backends for you with secrets you never see. Call list_secrets to learn
@@ -90,7 +107,7 @@ def build(broker: Broker) -> MCPServer:
         method: str,
         url: str,
         headers: dict[str, str] | None = None,
-        body: str | None = None,
+        body: Body = None,  # None: no body (see Body)
         follow_redirects: bool = True,
         ctx: Context | None = None,
     ) -> dict[str, Any] | InputRequiredResult:
