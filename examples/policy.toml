@@ -8,6 +8,14 @@ allowed_hosts = ["status.example.com"]
 allow_private = []
 max_response_bytes = 65536
 timeout_seconds = 20
+# Request headers a call may send besides the default set (Accept, Content-Type, User-Agent,
+# conditional headers and a few more) and the headers a secret is placed in. Range, If-Range and
+# method overrides are never sent.
+request_headers = ["x-acme-org"]
+# How long the broker waits for the person to answer a confirmation, in seconds.
+confirm_timeout_seconds = 120
+# The broker serves this policy only once a person has approved it: after any edit, run
+# `secret-broker policy approve` in a terminal to see the changes and approve them.
 
 [store]
 default = "keychain"                 # keychain | file | aws
@@ -23,6 +31,9 @@ default = "keychain"                 # keychain | file | aws
 description = "Acme API, read-only token"
 hosts = ["api.acme.example"]
 methods = ["GET"]
+# Only these paths: * is one segment, a last ** any number. Others are refused, and so is any path
+# servers could read two ways (.., %2F, //, ;, \).
+paths = ["/v1/items/**", "/v1/users/*/profile"]
 placements = ["header:Authorization"]
 rate_limit = "60/minute"
 
@@ -34,6 +45,7 @@ placements = ["query:key"]
 [secrets.WEBHOOK_SIGNING_KEY]
 description = "Signs outgoing webhook bodies; never sent anywhere"
 sign = ["hmac-sha256"]
+confirm = "always"                   # ask the person before every signature
 
 [secrets.RELEASE_SIGNER]
 description = "ML-DSA-65 release signing key (32-byte seed, hex)"
@@ -44,8 +56,12 @@ key_encoding = "hex"
 description = "Created by the broker, then registered with the partner's API"
 hosts = ["api.partner.example"]
 methods = ["POST"]
+paths = ["/webhooks"]
 placements = ["body"]
 allow_generate = true
+# never | writes | always. "writes": ask the person before a POST, PUT, PATCH or DELETE, a
+# signature or generating the value. `policy add` sets it when it adds a write method.
+confirm = "writes"
 
 [secrets.BILLING_API_KEY]
 description = "Billing API key, kept in AWS Secrets Manager"

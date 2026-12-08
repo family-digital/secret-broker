@@ -105,9 +105,11 @@ A TOML file with no values in it, `~/.config/secret-broker/policy.toml` (or
 
 | Per secret | Meaning |
 |---|---|
-| `hosts` | Where it may be sent: `api.example.com` (port 443), `api.example.com:8443`, or `*.example.com` (subdomains, not the apex; never on a domain where others can get a subdomain) |
+| `hosts` | Where it may be sent: `api.example.com` (port 443), `api.example.com:8443`, or `*.example.com` (subdomains, not the apex; never on a domain where others can get a subdomain, and refused over a public suffix such as `*.com`, `*.co.uk` or `*.github.io`) |
 | `methods` | HTTP methods it may be sent with; default `["GET"]` |
+| `paths` | Paths it may be sent to on those hosts: `/v1/items` (exactly, with or without a final `/`), `/v1/*/items` (`*` is one segment), `/v1/items/**` (a last `**` is any number of segments, none included). Default: any path. Matched case-sensitively, after decoding escapes of plain characters (`%69` is `i`); a path servers could read two ways (`..`, `%2e`, `%2F`, `//`, `;`, `\`, `%25`, characters that fold to these) is refused. Every redirect hop is checked too |
 | `placements` | Where in the request: `header:<Name>`, `query:<param>`, `body`, `path`. Never the host, a header name, a query parameter name or the fragment |
+| `confirm` | When to ask the person before a call that uses it: `never` (default), `writes` (a request with `POST`, `PUT`, `PATCH` or `DELETE`, a signature, or generating the value) or `always`. See [Confirmation by the person](#confirmation-by-the-person) |
 | `rate_limit` | e.g. `60/minute`, per broker process |
 | `sign` | Signing algorithms it may be used for: `hmac-sha256`, `hmac-sha512`, `ed25519`, `ml-dsa-65` |
 | `key_encoding` | How a signing key is stored: `utf-8` (default), `base64`, `hex` (raw seeds), or PEM |
@@ -121,9 +123,70 @@ A TOML file with no values in it, `~/.config/secret-broker/policy.toml` (or
 | `allow_private` | Host names or networks (CIDR) that may resolve to private, loopback or link-local addresses. A cloud metadata address must be named exactly (`169.254.169.254/32`) |
 | `ca_file` | Extra trust anchors (PEM), for backends with a private CA |
 | `max_response_bytes`, `timeout_seconds`, `max_redirects`, `response_headers` | Limits, and extra response headers to return (`set-cookie` and authorization headers never are) |
+| `request_headers` | Extra request headers a call may send. Without it a call may send `Accept`, `Accept-Language`, `Cache-Control`, `Content-Language`, `Content-Type`, `Idempotency-Key`, the `If-Match`/`If-None-Match`/`If-Modified-Since`/`If-Unmodified-Since` headers, `Prefer`, `User-Agent`, `X-Request-Id`, and the headers any secret is placed in. `Range`, `If-Range` and the method overrides (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) are never sent: a range reads a stored value back in pieces redaction cannot match, and an override runs another method than the one checked. A call that uses a secret may not name `_method` in its query or body either |
+| `confirm_timeout_seconds` | How long to wait for the person's answer to a confirmation; default 120 |
 
 Edit it with `secret-broker policy add|remove|check|show`, or by hand and then
-`secret-broker policy check`. The broker reads it at start: restart the server after a change.
+`secret-broker policy check` and `secret-broker policy approve`. The broker reads it at start:
+restart the server after a change.
+
+`policy add` takes `--host`, `--method`, `--path`, `--placement` and `--sign` (each may be given
+more than once, and adds to what the secret has), and `--description`, `--rate-limit`,
+`--confirm`, `--store`, `--aws-secret-id`, `--aws-json-key`, `--key-encoding`,
+`--allow-generate`. When it gives a secret a write
+method and the secret has no `confirm` yet, it sets `confirm = "writes"` and says so; add
+`--confirm never` to turn that off.
+
+### Policy approval
+
+The broker serves only a policy a person approved. Anything that can write the policy file (a
+script, a tool, an agent following a prompt injection) could otherwise widen it, and the change
+would take effect at the next start without anyone seeing it.
+
+```sh
+secret-broker policy approve      # shows what changed since the last approval, then asks for a code
+```
+
+It lists what the policy allows that differs from the last approved one: secrets added or removed,
+and for each secret its hosts, methods, paths, placements, `confirm` and the rest; then global
+settings and the store. To approve, type the code it shows. It runs only at a terminal. `policy
+init`, `add` and `remove` run at a terminal approve their own change, if the policy was approved
+before it; otherwise they say the change waits for `policy approve`. Comments and layout are not
+part of what is approved.
+
+`serve`, `set` and `delete` refuse a policy that has not been approved or has changed since, and
+say which command to run. A policy from before approval existed loads as it did, and is refused
+until a person approves it once.
+
+The approval's SHA-256 is kept in the OS keychain, or, when the policy's default store is the
+encrypted file, sealed in that file: an edit of the policy file alone cannot forge it. A copy of
+the approved policy, `policy.approved.json` beside it, is used only to show the changes, and only
+while its hash matches. This stops silent edits, not an agent that has a shell on your account,
+which can fake a terminal; see the threat model, limit 4.
+
+### Confirmation by the person
+
+A secret with `confirm = "writes"` or `"always"` is used only after the person allows the call.
+The broker asks through the MCP client (MCP elicitation): the client shows the caller (`stdio`,
+or the HTTP caller's name), the tool, the method and URL (host and path), which secrets go
+where, and the start of the body or message, never a value, and the person allows or declines.
+The model has no tool to answer. Over HTTP each caller's client asks its own person; a caller
+is asked only about secrets its token may use.
+
+- Only an explicit allow counts. A decline, a cancel, no answer within `confirm_timeout_seconds`,
+  an answer that does not fit, or a client without elicitation refuses the call, with a reason and
+  an audit line (`confirm-declined`, `confirm-cancelled`, `confirm-timeout`, `confirm-invalid`,
+  `confirm-unsupported`, `confirm-failed`).
+- An answer is for that one call, once (`confirm-reused` otherwise). A redirect after a confirmed
+  request is not followed: the answer says where it led, and calling there asks again.
+- It works with both ways MCP asks: a request to the client during the call (protocol versions
+  before 2026-07-28), and the 2026-07-28 round in which the call returns the question and the
+  client calls again with the answer. The SDK seals the state of that round and binds it to the
+  call; the broker binds the answer to the caller too, so one caller's allow never lets another
+  caller's call through.
+- It trusts the client to show the question to a person. A client set to answer by itself (Claude
+  Code's `Elicitation` hooks can) defeats it; so does an agent that can run its own MCP client
+  against the broker. See the threat model, limit 4.
 
 ## Stores
 

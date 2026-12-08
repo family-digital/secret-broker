@@ -14,6 +14,8 @@ import json
 import secrets
 import threading
 import time
+import tomllib
+import urllib.parse
 from typing import Any
 
 import pytest
@@ -22,6 +24,7 @@ from secret_broker import net
 from secret_broker import policy as policy_module
 from secret_broker.broker import BrokerError
 from secret_broker.http_auth import BearerAuth, TokenFile
+from secret_broker.policy import PolicyError
 from secret_broker.redact import Redactor, forms
 from secret_broker.stores import StoreError
 
@@ -349,3 +352,277 @@ def test_an_answer_is_checked_for_every_secret_in_the_policy(make_broker, backen
     setup.broker.stores._open["file"] = Unreadable()  # type: ignore[assignment]
     with pytest.raises(BrokerError, match="ELSEWHERE could not be read"):
         setup.broker.http_request("GET", backend.url("/echo", host="other.example.test"))
+
+
+# Request headers ---------------------------------------------------------------------------------
+
+
+def test_range_requests_cannot_read_a_stored_value_back_in_pieces(setup, values) -> None:
+    """Was a hole (review R1): any header the broker did not set was forwarded, so a value
+    written through an allowed body placement could be read back with `Range: bytes=i-j`, a few
+    bytes at a time; no piece matches a form of the value, so every piece came back in clear."""
+    backend = setup.backend
+    tag = secrets.token_hex(4)
+    setup.broker.http_request(
+        "POST",
+        backend.url(f"/store?id={tag}"),
+        headers={"Content-Type": "text/plain"},
+        body="{{secret:BODY_PASS}}",
+    )
+    before = len(backend.seen)
+    pieces = []
+    for start in range(0, len(values["BODY_PASS"]), 4):
+        with contextlib.suppress(BrokerError):
+            answer = setup.broker.http_request(
+                "GET",
+                backend.url(f"/fetch?id={tag}", host="other.example.test"),
+                headers={"Range": f"bytes={start}-{start + 3}"},
+            )
+            pieces.append(answer["body"])
+    assert "".join(pieces) != values["BODY_PASS"]
+    assert len(backend.seen) == before
+
+
+@pytest.mark.parametrize("header", ["X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override"])
+@pytest.mark.parametrize(
+    ("method", "url", "headers"),
+    [
+        ("POST", "/echo", {"X-Api-Key": "{{secret:API_TOKEN}}"}),  # GET and POST only
+        ("GET", "/echo?key={{secret:QUERY_KEY}}", {}),  # GET only
+    ],
+    ids=["post-secret", "get-only-secret"],
+)
+def test_a_secret_cannot_be_sent_with_a_method_override_header(
+    setup, header, method, url, headers
+) -> None:
+    """Was a hole (review R2): `methods` bounds what a secret can do, but method-override
+    headers were forwarded, so a backend that honours them ran the request as DELETE."""
+    before = len(setup.backend.seen)
+    with pytest.raises(BrokerError, match="never sent"):
+        setup.broker.http_request(
+            method, setup.backend.url(url), headers={**headers, header: "DELETE"}
+        )
+    assert len(setup.backend.seen) == before
+
+
+@pytest.mark.parametrize(
+    ("url", "headers", "body"),
+    [
+        ("/echo?_method=DELETE", {"X-Api-Key": "{{secret:API_TOKEN}}"}, None),
+        (
+            "/echo",
+            {"Content-Type": "application/x-www-form-urlencoded"},
+            "_method=DELETE&password={{secret:BODY_PASS}}",
+        ),
+        (
+            "/echo",
+            {"Content-Type": "application/json"},
+            '{"_method": "DELETE", "password": "{{secret:BODY_PASS}}"}',
+        ),
+        (
+            "/echo",
+            {"Content-Type": "text/plain"},  # some servers read a form whatever the type says
+            "_METHOD=delete&password={{secret:BODY_PASS}}",
+        ),
+    ],
+    ids=["query", "form", "json", "mislabelled-form"],
+)
+def test_a_secret_cannot_be_sent_with_a_method_parameter(setup, url, headers, body) -> None:
+    """Was a hole (review R2): Rails, Laravel, Symfony and Express's method-override read a
+    `_method` parameter in the query or body as the method to run."""
+    before = len(setup.backend.seen)
+    with pytest.raises(BrokerError, match="_method"):
+        setup.broker.http_request("POST", setup.backend.url(url), headers=headers, body=body)
+    assert len(setup.backend.seen) == before
+    # Without a secret, the request is the agent's own: nothing in the policy bounds its method.
+    setup.broker.http_request(
+        "POST", setup.backend.url(url.split("?")[0], host="other.example.test"), body="_method=x"
+    )
+
+
+def test_only_the_request_headers_the_policy_allows_are_sent(make_broker, backend) -> None:
+    """Was a hole (the root of R1 and R2): every header the broker did not set itself was
+    forwarded. Now a request sends only a short default set, the headers a secret is placed in,
+    and those the policy's request_headers adds."""
+    url = backend.url("/echo", host="other.example.test")
+    setup = make_broker()
+    with pytest.raises(BrokerError, match="request_headers"):
+        setup.broker.http_request("GET", url, headers={"X-Debug": "1"})
+    setup = make_broker(request_headers=["X-Debug"])
+    setup.broker.http_request(
+        "GET",
+        url,
+        headers={"X-Debug": "1", "accept": "application/json", "X-Api-Key": "not a secret"},
+    )
+    sent = backend.last["headers"]
+    assert sent["x-debug"] == "1" and sent["accept"] == "application/json"
+    assert sent["x-api-key"] == "not a secret"  # API_TOKEN's placement header
+
+
+# Paths -------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def paths_setup(make_broker, backend):  # type: ignore[no-untyped-def]
+    return make_broker(
+        secrets={
+            "API_TOKEN": {
+                "hosts": [f"api.example.test:{backend.port}"],
+                "methods": ["GET"],
+                "placements": ["header:X-Api-Key"],
+                "paths": ["/echo", "/redirect", "/v1/items/**"],
+            }
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/items/../admin",
+        "/v1/items/./../admin",
+        "/v1/items/%2e%2e/admin",
+        "/v1/items/.%2E/admin",
+        "/v1/items/..%2Fadmin",
+        "/v1/items%2F..%2Fadmin",
+        "//admin",
+        "/v1/items//../admin",
+        "/v1/items;x=/../admin",
+        "/v1/items/..;/admin",
+        "/v1/items/..\\admin",
+        "/v1/items/..%5Cadmin",
+        "/v1/items/%252e%252e/admin",
+        "/v1/items/%EF%BC%8E%EF%BC%8E/admin",  # fullwidth full stops, which fold to ..
+        "/v1/items/%E2%80%A5/admin",  # the two dot leader, which folds to ..
+        "/v1/items/a%EF%BC%8Fadmin",  # a fullwidth solidus, which folds to /
+        "/v1/items/%C0%AE%C0%AE/admin",  # an overlong encoding of .
+        "/v1/items/%2",
+        "/admin",
+        "/V1/items/1",
+        "/echo/more",
+        "/v1/item",
+    ],
+)
+def test_a_secret_never_goes_to_a_path_outside_its_paths(paths_setup, path) -> None:
+    """A path the secret's `paths` do not allow, or one servers could read as such a path, is
+    refused before anything is sent."""
+    backend = paths_setup.backend
+    before = len(backend.seen)
+    with pytest.raises(BrokerError) as caught:
+        paths_setup.broker.http_request(
+            "GET", backend.url(path), headers={"X-Api-Key": "{{secret:API_TOKEN}}"}
+        )
+    assert "path" in str(caught.value)
+    assert len(backend.seen) == before
+
+
+@pytest.mark.parametrize(
+    ("path", "sent"),
+    [
+        ("/echo", "/echo"),
+        ("/echo/", "/echo/"),
+        ("/v1/items", "/v1/items"),
+        ("/v1/items/a/b", "/v1/items/a/b"),
+        ("/v1/%69tems/1", "/v1/items/1"),
+        ("/v1/items/a%2db/%c3%a9", "/v1/items/a-b/%C3%A9"),
+    ],
+)
+def test_an_allowed_path_is_sent_in_its_normal_form(paths_setup, values, path, sent) -> None:
+    backend = paths_setup.backend
+    paths_setup.broker.http_request(
+        "GET", backend.url(path), headers={"X-Api-Key": "{{secret:API_TOKEN}}"}
+    )
+    assert backend.last["raw_path"] == sent
+    assert backend.last["headers"]["x-api-key"] == values["API_TOKEN"]
+
+
+@pytest.mark.parametrize(
+    "to", ["/admin", "/v1/items/%2e%2e/admin", "/v1/items/%252e/admin", "//admin/x"]
+)
+def test_a_redirect_to_a_path_the_secret_may_not_go_is_not_followed(paths_setup, to) -> None:
+    """Every hop's path is checked like the first request's."""
+    backend = paths_setup.backend
+    before = len(backend.seen)
+    result = paths_setup.broker.http_request(
+        "GET",
+        backend.url("/redirect?to=" + urllib.parse.quote(to, safe="")),
+        headers={"X-Api-Key": "{{secret:API_TOKEN}}"},
+    )
+    assert result["redirect_not_followed"]
+    assert [r["path"] for r in backend.seen[before:]] == ["/redirect"]
+
+
+def test_a_redirect_to_an_allowed_path_is_followed(paths_setup, values) -> None:
+    backend = paths_setup.backend
+    result = paths_setup.broker.http_request(
+        "GET",
+        backend.url("/redirect?to=" + urllib.parse.quote("/v1/%69tems/x", safe="")),
+        headers={"X-Api-Key": "{{secret:API_TOKEN}}"},
+    )
+    assert "redirect_not_followed" not in result
+    assert backend.last["raw_path"] == "/v1/items/x"
+    assert backend.last["headers"]["x-api-key"] == values["API_TOKEN"]
+
+
+# Policy text -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"secrets": {"X\n": {"hosts": []}}},
+        {"secrets": {"A": {"placements": ["header:X-Key\n"]}}},
+        {"secrets": {"A": {"placements": ["query:key\n"]}}},
+        {"secrets": {"A": {"hosts": ["api.example.com\n"]}}},
+        {"secrets": {"A": {"rate_limit": "1/minute\n"}}},
+        {"request_headers": ["X-Debug\n"]},
+    ],
+)
+def test_a_name_with_a_trailing_newline_is_refused(raw) -> None:
+    """Was a hole (review R9): the name patterns ended in `$`, which also matches before a final
+    newline, so "X\\n" passed as a secret name and `policy add` then wrote a policy that did not
+    load."""
+    with pytest.raises(PolicyError):
+        policy_module.parse(raw)
+
+
+@pytest.mark.parametrize("text", ["tab\x7fdel", "nul\x00", "bell\x07", "c1\x85", "sep\u2028"])
+def test_dump_never_writes_a_policy_that_does_not_load(text) -> None:
+    """Was a hole (review R9b): dump checked the data, not the text it wrote; JSON leaves DEL
+    unescaped and TOML forbids it, so a description with one made a policy the broker could not
+    start with."""
+    raw = {"secrets": {"A": {"hosts": [], "description": text}}}
+    assert policy_module.parse(tomllib.loads(policy_module.dump(raw))) == policy_module.parse(raw)
+
+
+def test_dump_refuses_text_it_cannot_write() -> None:
+    with pytest.raises(PolicyError, match="cannot be written"):
+        policy_module.dump({"secrets": {"A": {"hosts": [], "description": "half \ud800"}}})
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "*.com",
+        "*.example",
+        "*.co.uk",
+        "*.com.au",
+        "*.github.io",
+        "*.s3.amazonaws.com",
+        "*.pages.dev:8443",
+    ],
+)
+def test_a_wildcard_over_a_public_suffix_is_refused(pattern) -> None:
+    """`*.github.io` or `*.com` would let a secret go to a host anyone can register."""
+    for raw in (
+        {"secrets": {"A": {"hosts": [pattern]}}},
+        {"allowed_hosts": [pattern]},
+        {"allow_private": [pattern]},
+    ):
+        with pytest.raises(PolicyError, match="public suffix"):
+            policy_module.parse(raw)
+
+
+@pytest.mark.parametrize("pattern", ["*.example.com", "*.acme.co.uk", "*.api.example.com:8443"])
+def test_a_wildcard_under_a_registered_name_is_allowed(pattern) -> None:
+    policy_module.parse({"secrets": {"A": {"hosts": [pattern]}}, "allowed_hosts": [pattern]})

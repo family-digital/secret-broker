@@ -36,9 +36,23 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
 
 1. **Authority is not hidden, only the value.** An agent that may send `ACME_TOKEN` to
    `api.acme.example` with `DELETE` can delete whatever that token can delete there. The broker
-   checks host, method and placement; it does not check paths, bodies or intent. Give the broker
-   the narrowest token the backend offers (read-only where you can), allow only the methods
-   needed, and set a rate limit.
+   checks host, method, path (when the policy lists `paths`) and placement, and sends only the
+   request headers the policy allows; it does not check bodies or intent. Give the broker the
+   narrowest token the backend offers (read-only where you can), allow only the methods and paths
+   needed, ask the person before writes (`confirm`), and set a rate limit.
+
+   `paths` bound where on a host a secret goes, not what the server does there. The broker refuses
+   a path that servers read in different ways (dot segments, encoded slashes and backslashes, `;`
+   parameters, double encoding, invalid or overlong UTF-8, characters that fold to `.`, `/` or `\`)
+   rather than guess how one server reads it, and sends the path in one plain form. It cannot see a
+   server's own routing: a rewrite, a proxy in front of another service, or an allowed path that
+   is itself an open forward (`/v1/items/fetch?url=...`). A server that ignores case reads an
+   allowed path as that same path, so matching with case loses nothing.
+
+   A request's method is bounded only as far as the server takes it from the request line. The
+   broker never sends the method-override headers and refuses a `_method` parameter beside a
+   secret, which covers the common frameworks; an API that reads the action from the body itself
+   (a JSON-RPC method, a GraphQL mutation) does what the body says.
 
 2. **Redaction covers the encodings listed below, not every transformation.** A backend that
    echoes a value split into pieces (for example half in one JSON field and half in another),
@@ -59,9 +73,33 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
 4. **Prompt injection can cause allowed calls.** Text the agent reads (including a backend's own
    answer) can tell it to make requests the policy allows: to read data and repeat it elsewhere,
    to delete, to send a signed webhook. The broker cannot tell an injected request from an
-   intended one. What helps: narrow policies, human approval of `http_request` calls in the
-   harness for anything that writes, separate read and write secrets, rate limits, and reading the
-   audit log.
+   intended one. What helps: narrow policies (hosts, methods and `paths`), confirmation by the
+   person for anything that writes (`confirm`), separate read and write secrets, rate limits, and
+   reading the audit log.
+
+   **Confirmation trusts the MCP client.** With `confirm`, the broker asks the person through the
+   client (MCP elicitation) before the call, showing the caller, tool, method, host, path, which
+   secrets go where and the start of the body, never a value; only an explicit allow lets the call
+   through, once, for that caller, and a redirect after it is not followed. Over HTTP the question
+   goes to the calling client, so it reaches a person only if that client has one watching (a
+   caller run unattended gets `confirm-unsupported` or no answer, and the call is refused). The
+   broker cannot tell a person's answer from one the client made up. A client can be set to answer
+   by itself (Claude Code's `Elicitation` hooks can), and an agent that can run its own MCP client
+   against the broker (with a shell on the broker's account for stdio, or with the HTTP token) can
+   allow its own calls. A person who allows without reading allows the call; the question shows
+   what the agent wrote, cut at 300 characters. A question no one answers in time refuses the
+   call; with the 2026-07-28 protocol the question goes back with the call's result, so a client
+   that never calls again leaves no audit line for it.
+
+   **Policy approval stops silent edits, not an agent with a shell.** The broker serves only a
+   policy a person approved (`secret-broker policy approve`, or `policy add`/`remove` at a
+   terminal), and keeps the approval's hash in the keychain or in the encrypted file, where an edit
+   of the policy file alone cannot reach it. So an agent with a file-writing tool (or a prompt
+   injection steering one) cannot widen the policy unseen. "A person" means someone at a terminal
+   who types the code it shows. An agent with a shell on the same OS account can fake a terminal
+   (`script`, `expect`) and approve, run `policy add` itself, write the keychain entry, or put back
+   an older encrypted file together with the policy it approved. When that matters, run the broker
+   as another OS user (limit 3).
 
 5. **The data in answers is not hidden.** The broker redacts stored values, not the data the
    backend returns. Customer data, personal data or another credential that a backend returns
@@ -82,7 +120,12 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
 
 8. **A wildcard host trusts every subdomain.** `*.example.com` lets a secret go to any name under
    `example.com`. Never use a wildcard on a domain where other people can get a subdomain (a
-   hosting platform's shared domain, a user-content domain): name the exact host.
+   hosting platform's shared domain, a user-content domain): name the exact host. The broker
+   refuses the wildcards it knows are public suffixes: a single label (`*.com`), a country's
+   shared second level (`*.co.uk`, `*.com.au`), and a short list of shared hosting domains
+   (`*.github.io`, `*.amazonaws.com`, `*.pages.dev` and others, with any name under them). It does
+   not carry the full Public Suffix List, which changes every month and would add a dependency, so
+   a shared domain not on its list is still accepted.
 
 9. **A slow backend can hold a call.** `timeout_seconds` bounds each connect and each read, not the
    whole exchange, so a server that sends a byte at a time can keep a call open for a long time.
@@ -112,6 +155,12 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
 |---|---|---|
 | Values entered with `secret-broker set` (hidden prompt or stdin), no tool to enter or read a value | The value never enters the conversation | A person pasting it into the chat anyway |
 | Default-deny policy per secret: hosts, methods, placements | Sending a secret to a host, method or place you did not name; a secret in a host name, header name or query parameter name | What the agent does at an allowed host with an allowed method |
+| Per-secret `paths`, matched by segment; a path servers read in different ways refused; the path sent in one plain form; every redirect hop's path checked | Sending a secret to an endpoint you did not name on an allowed host, including through `..`, `%2e%2e`, `%2F`, `//`, `;`, `\`, `%5C`, double encoding, overlong UTF-8 and characters that fold to `.` or `/` | A server's own routing of an allowed path (limit 1) |
+| Request headers allow-listed: a default set, the headers a secret is placed in, and `request_headers`; `Range`, `If-Range` and method overrides never sent; no `_method` parameter beside a secret | Reading a stored value back in pieces with ranges, which redaction cannot match; running a request with a method the secret may not use; headers a backend reads in ways the policy cannot see | A header the policy adds on purpose; an API that takes its action from the body (limit 1) |
+| Confirmation by the person (`confirm`), through MCP elicitation: one exact call, once, within `confirm_timeout_seconds`; anything but an explicit allow refuses; no redirect followed after it | An injected write the person did not expect, when the client shows the question | A client or hook that answers by itself; an agent with its own MCP client; a person who allows without reading (limit 4) |
+| Policy approval: the broker serves only the policy a person last approved; the approval's hash kept in the keychain or sealed in the encrypted file; `policy approve` shows what changed and asks for a typed code at a terminal | An edit of the policy file (by a tool, a script or a prompt injection) taking effect without a person seeing it | An agent with a shell on the same account (limit 4) |
+| Wildcard hosts refused over a public suffix: a single label, a country's shared second level, a short list of shared hosting domains | `*.com` or `*.github.io` letting a secret go to a name anyone can register | A shared domain not on the list (limit 8) |
+| Names in the policy matched to the end of the text; `policy add` writes only text that reads back as the same policy | A name with a trailing newline; a description with a control character making a policy the broker cannot start with | |
 | https only, certificate verified (system trust plus optional `ca_file`) | Sending a value in clear text or to an impostor | A trusted CA mis-issuing a certificate |
 | Resolve once, check every address, connect to the checked address (host name kept for TLS and Host) | Private, loopback, link-local, site-local, metadata and other non-public addresses, including IPv4 inside IPv6 (mapped, compatible, NAT64, 6to4, Teredo); DNS rebinding between check and connect; the same checks on every redirect | A public address that the policy allows but that forwards to something private; a network's own NAT64 prefix other than `64:ff9b::/96` |
 | Metadata addresses only when named exactly | A broad `allow_private` network that happens to contain `169.254.169.254` | A policy that names it on purpose |

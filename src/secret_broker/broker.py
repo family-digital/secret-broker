@@ -23,6 +23,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, quote_plus, unquote_plus, urljoin, urlsplit
@@ -30,12 +31,16 @@ from urllib.parse import quote, quote_plus, unquote_plus, urljoin, urlsplit
 from secret_broker import callers, net, tls_probe
 from secret_broker.audit import Audit, AuditError
 from secret_broker.policy import (
+    BROKER_SETS,
     HEADER_NAME,
     HOST,
     METHODS,
     NEVER_RETURNED,
+    NEVER_SENT,
+    PathError,
     Policy,
     SecretPolicy,
+    normalise_path,
 )
 from secret_broker.redact import EMPTY, Redactor
 from secret_broker.stores import StoreError, Stores
@@ -45,21 +50,9 @@ PLACEHOLDER = re.compile(r"\{\{secret:([A-Za-z_][A-Za-z0-9_]{0,63})\}\}")
 # rather than sent as literal text.
 LOOSE = re.compile(r"\{\{\s*secret\s*:", re.IGNORECASE)
 REDIRECTS = {301, 302, 303, 307, 308}
-REFUSED_REQUEST_HEADERS = frozenset(
-    {
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "keep-alive",
-        "te",
-        "upgrade",
-        "expect",
-        "accept-encoding",
-        "proxy-authorization",
-        "proxy-connection",
-    }
-)
+# The parameter some frameworks (Rails, Laravel, Symfony, Express's method-override) read as the
+# method, in a query, a form or a JSON body.
+METHOD_PARAMETER = re.compile(r"(?<![A-Za-z0-9_])_method(?![A-Za-z0-9_])", re.IGNORECASE)
 DEFAULT_RESPONSE_HEADERS = frozenset(
     {
         "cache-control",
@@ -130,6 +123,105 @@ def _unlogged(written: bool) -> str:
         " (and its audit line could not be written: the broker sends nothing more until the "
         "audit log can be written)"
     )
+
+
+@dataclass(frozen=True)
+class Question:
+    """What the person is asked before a call that a secret's `confirm` setting covers: the tool,
+    the request and the secret names. Never a value."""
+
+    tool: str
+    lines: tuple[str, ...]
+    # The whole call, for the digest: what the person is shown may be cut short.
+    binding: str = ""
+    # Who asks: "stdio", or the HTTP caller's name. Part of the digest, so an answer given to
+    # one caller's question never lets another caller's call through.
+    caller: str = ""
+
+    def text(self) -> str:
+        return "\n".join(
+            (
+                "The agent asks secret-broker to make this call with your secrets.",
+                "",
+                f"Caller: {shown(self.caller or 'unknown', 64)}",
+                f"Tool: {self.tool}",
+                *self.lines,
+                "",
+                "Allow it only if you expected it. Values are never shown.",
+            )
+        )
+
+    def digest(self) -> str:
+        whole = json.dumps([self.text(), self.binding])
+        return hashlib.sha256(whole.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class Answer:
+    """The person's answer to a Question, as the MCP client reported it.
+
+    outcome: accept, decline, cancel, timeout, unsupported (the client cannot ask), invalid,
+    failed or reused. An accept carries the digest of the question it answers.
+    """
+
+    outcome: str
+    digest: str = ""
+
+
+# A call that needed the person's confirmation and was not made: the audit reason code and the
+# message, by the answer's outcome.
+NOT_CONFIRMED = {
+    "decline": (
+        "confirm-declined",
+        "the person declined this call; do not repeat it unless they ask you to",
+    ),
+    "cancel": (
+        "confirm-cancelled",
+        "the person closed the confirmation without allowing this call",
+    ),
+    "unsupported": (
+        "confirm-unsupported",
+        "this call needs the person's confirmation, and the MCP client cannot ask for it (it "
+        "does not support elicitation); nothing was sent",
+    ),
+    "invalid": (
+        "confirm-invalid",
+        "the confirmation's answer was not valid, so the call was not made",
+    ),
+    "failed": (
+        "confirm-failed",
+        "the confirmation could not be asked, so the call was not made",
+    ),
+    "reused": (
+        "confirm-reused",
+        "that confirmation was already used; make the call again to be asked again",
+    ),
+}
+
+
+def shown(text: str, limit: int = 300) -> str:
+    """Text the agent wrote, made safe to show the person: unprintable characters (including
+    direction overrides) escaped, and cut to `limit` characters."""
+    clean = "".join(
+        c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text
+    )
+    return clean if len(clean) <= limit else clean[: limit - 3] + "..."
+
+
+@dataclass
+class _HttpPlan:
+    """An http_request that has passed every policy check, before any value is read."""
+
+    method: str
+    host: str
+    port: int
+    path: str
+    query: list[str]
+    headers: dict[str, str]
+    body: str | None
+    names: list[str]
+    secrets: dict[str, SecretPolicy]
+    question: Question | None
 
 
 class _Call:
@@ -342,6 +434,30 @@ class Broker:
                 watched[secret.name] = value
         return watched
 
+    def _confirmed(self, question: Question | None, answer: Answer | None) -> None:
+        """Refuse a call that needed the person's confirmation and did not get it for exactly
+        this question. Runs after the policy checks and before any value is read."""
+        if question is None:
+            return
+        if answer is None:
+            raise Refused(
+                "confirm-required",
+                "this call needs the person's confirmation, which the broker asks for through "
+                "the MCP client; none was given",
+            )
+        if answer.outcome == "accept":
+            if hmac.compare_digest(answer.digest, question.digest()):
+                return
+            raise Refused("confirm-mismatch", "the confirmation given was for another call")
+        if answer.outcome == "timeout":
+            seconds = round(self.policy.confirm_timeout_seconds)
+            raise Refused(
+                "confirm-timeout",
+                f"the person did not answer within {seconds} seconds, so the call was not made",
+            )
+        code, reason = NOT_CONFIRMED.get(answer.outcome, NOT_CONFIRMED["invalid"])
+        raise Refused(code, reason)
+
     # list_secrets ----------------------------------------------------------------------------
 
     def list_secrets(self) -> dict[str, Any]:
@@ -358,8 +474,10 @@ class Broker:
                         "hosts": list(s.hosts),
                         "methods": list(s.methods),
                         "placements": list(s.placements),
+                        "paths": list(s.paths),
                         "sign": list(s.sign),
                         "allow_generate": s.allow_generate,
+                        "confirm": s.confirm,
                         "rate_limit": s.rate_limit,
                         "store": s.store or self.policy.store.default,
                         "usage": usage.get(s.name, {"calls": 0, "refused": 0, "last_used": None}),
@@ -379,67 +497,21 @@ class Broker:
         headers: dict[str, str] | None = None,
         body: str | None = None,
         follow_redirects: bool = True,
+        confirmation: Answer | None = None,
     ) -> dict[str, Any]:
+        """Send the request. A request that a secret's `confirm` setting covers is sent only with
+        the person's `confirmation` of exactly this request (see question_for_http)."""
         with self._call("http_request") as call:
-            method = method.upper()
-            call.method = method
-            if method not in METHODS:
-                raise Refused("method", f"method {method} is not one the broker sends")
-            headers = dict(headers or {})
-            parts = urlsplit(url)
-            if parts.scheme.lower() != "https":
-                raise Refused("scheme", "only https URLs are allowed")
-            if LOOSE.search(parts.netloc) or "@" in parts.netloc:
-                raise Refused("url", "the host part of the URL may hold only a host name and port")
-            try:
-                host, port = (parts.hostname or "").lower(), parts.port or 443
-            except ValueError:
-                raise Refused("url", "the URL's port is not a number") from None
-            call.host = host
-            if not host:
-                raise Refused("url", "the URL has no host")
-            if LOOSE.search(parts.fragment):
-                raise Refused("placement", "a secret cannot be placed in the URL's fragment")
-
-            uses: list[tuple[str, str]] = []
-            uses += [(n, "path") for n in self._placeholders(parts.path)]
-            query = parts.query.split("&") if parts.query else []
-            for pair in query:
-                key, _, value = pair.partition("=")
-                if LOOSE.search(key):
-                    raise Refused(
-                        "placement", "a secret cannot be placed in a query parameter's name"
-                    )
-                uses += [(n, f"query:{unquote_plus(key)}") for n in self._placeholders(value)]
-            for pair in query:
-                if ";" in pair and LOOSE.search(pair):
-                    raise Refused(
-                        "placement",
-                        "a query parameter that holds a secret cannot hold ';' (some servers "
-                        "split the query there, which would move the secret to another parameter)",
-                    )
-            for key, value in headers.items():
-                if not isinstance(value, str) or not HEADER_NAME.match(key) or LOOSE.search(key):
-                    raise Refused("header", "a header name is not valid, or holds a placeholder")
-                if key.lower() in REFUSED_REQUEST_HEADERS:
-                    raise Refused("header", f"the broker sets the {key} header itself")
-                uses += [(n, f"header:{key}") for n in self._placeholders(value)]
-            if body is not None:
-                uses += [(n, "body") for n in self._placeholders(body)]
-
-            names = sorted({n for n, _ in uses})
-            call.secrets = names
-            secrets = {n: self._secret(n) for n in names}
-            for name, placement in uses:
-                secret = secrets[name]
-                if not secret.allows_host(host, port):
-                    raise Refused("host-not-allowed", f"{name} may not be sent to {host}:{port}")
-                if method not in secret.methods:
-                    raise Refused("method-not-allowed", f"{name} may not be sent with {method}")
-                if not secret.allows_placement(placement):
-                    raise Refused("placement", f"{name} may not be placed in {placement}")
-            if not names and not self.policy.any_host_allowed(host, port):
-                raise Refused("host-not-allowed", f"{host}:{port} is not in the policy")
+            plan = self._plan_http(call, method, url, headers, body)
+            self._confirmed(plan.question, confirmation)
+            method, host, port = plan.method, plan.host, plan.port
+            headers, body, query, names, secrets = (
+                plan.headers,
+                plan.body,
+                plan.query,
+                plan.names,
+                plan.secrets,
+            )
             addresses = net.resolve_checked(self.policy, host, port, self.resolver)
             for secret in secrets.values():
                 self._take_rate(secret)
@@ -452,7 +524,7 @@ class Broker:
             def fill(text: str, encode: Callable[[str], str]) -> str:
                 return PLACEHOLDER.sub(lambda m: encode(values[m.group(1)]), text)
 
-            path = fill(parts.path or "/", lambda v: quote(v, safe=""))
+            path = fill(plan.path, lambda v: quote(v, safe=""))
             filled_query = []
             for pair in query:
                 key, sep, value = pair.partition("=")
@@ -497,6 +569,13 @@ class Broker:
                 location = next((v for k, v in raw.headers if k.lower() == "location"), None)
                 if not (follow_redirects and raw.status in REDIRECTS and location):
                     break
+                if plan.question is not None:
+                    refused_redirect = (
+                        "the person confirmed this request, not the one it redirects to; call the "
+                        "new location to be asked about it"
+                    )
+                    refused_location = location
+                    break
                 if len(redirects) >= self.policy.max_redirects:
                     refused_redirect = "too many redirects"
                     break
@@ -522,6 +601,143 @@ class Broker:
                 result["redirect_not_followed"] = redactor.text(refused_redirect)
                 result["redirect_location"] = redactor.wire(refused_location or "")
             return redactor.any(result)  # type: ignore[return-value]
+
+    def question_for_http(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: str | None = None,
+    ) -> Question | None:
+        """What to ask the person before this request, or None when no secret it uses asks for
+        confirmation (or the policy refuses it anyway, which http_request then reports). Reads no
+        value and sends nothing."""
+        try:
+            return self._plan_http(_Call(), method, url, headers, body).question
+        except Refused:
+            return None
+
+    def _plan_http(
+        self,
+        call: _Call,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None,
+        body: str | None,
+    ) -> _HttpPlan:
+        """Every policy check of a request, before any address is resolved or value read."""
+        method = method.upper()
+        call.method = method
+        if method not in METHODS:
+            raise Refused("method", f"method {method} is not one the broker sends")
+        headers = dict(headers or {})
+        parts = urlsplit(url)
+        if parts.scheme.lower() != "https":
+            raise Refused("scheme", "only https URLs are allowed")
+        if LOOSE.search(parts.netloc) or "@" in parts.netloc:
+            raise Refused("url", "the host part of the URL may hold only a host name and port")
+        try:
+            host, port = (parts.hostname or "").lower(), parts.port or 443
+        except ValueError:
+            raise Refused("url", "the URL's port is not a number") from None
+        call.host = host
+        if not host:
+            raise Refused("url", "the URL has no host")
+        if LOOSE.search(parts.fragment):
+            raise Refused("placement", "a secret cannot be placed in the URL's fragment")
+
+        uses: list[tuple[str, str]] = []
+        uses += [(n, "path") for n in self._placeholders(parts.path)]
+        query = parts.query.split("&") if parts.query else []
+        for pair in query:
+            key, _, value = pair.partition("=")
+            if LOOSE.search(key):
+                raise Refused("placement", "a secret cannot be placed in a query parameter's name")
+            uses += [(n, f"query:{unquote_plus(key)}") for n in self._placeholders(value)]
+        for pair in query:
+            if ";" in pair and LOOSE.search(pair):
+                raise Refused(
+                    "placement",
+                    "a query parameter that holds a secret cannot hold ';' (some servers "
+                    "split the query there, which would move the secret to another parameter)",
+                )
+        for key, value in headers.items():
+            if not isinstance(value, str) or not HEADER_NAME.match(key) or LOOSE.search(key):
+                raise Refused("header", "a header name is not valid, or holds a placeholder")
+            lower = key.lower()
+            if lower in BROKER_SETS:
+                raise Refused("header", f"the broker sets the {key} header itself")
+            if lower in NEVER_SENT:
+                raise Refused("header", f"the {key} header is never sent: {NEVER_SENT[lower]}")
+            if not self.policy.allows_request_header(key):
+                raise Refused(
+                    "header",
+                    f"the policy does not let a request send the {key} header (a person can add "
+                    "it to the policy's request_headers)",
+                )
+            uses += [(n, f"header:{key}") for n in self._placeholders(value)]
+        if body is not None:
+            uses += [(n, "body") for n in self._placeholders(body)]
+
+        names = sorted({n for n, _ in uses})
+        call.secrets = names
+        if names and (
+            any(METHOD_PARAMETER.search(unquote_plus(p.partition("=")[0])) for p in query)
+            or (body is not None and METHOD_PARAMETER.search(body))
+        ):
+            raise Refused(
+                "method-override",
+                "a request that uses a secret cannot name _method in its query or body, which "
+                "some frameworks read as the method to run",
+            )
+        secrets = {n: self._secret(n) for n in names}
+        for name, placement in uses:
+            secret = secrets[name]
+            if not secret.allows_host(host, port):
+                raise Refused("host-not-allowed", f"{name} may not be sent to {host}:{port}")
+            if method not in secret.methods:
+                raise Refused("method-not-allowed", f"{name} may not be sent with {method}")
+            if not secret.allows_placement(placement):
+                raise Refused("placement", f"{name} may not be placed in {placement}")
+        if not names and not self.policy.any_host_allowed(host, port):
+            raise Refused("host-not-allowed", f"{host}:{port} is not in the policy")
+        path = parts.path or "/"
+        if any(s.paths for s in secrets.values()):
+            path = self._checked_path(path, secrets.values())
+
+        question = None
+        if any(s.confirms("http_request", method) for s in secrets.values()):
+            where = f"https://{host}" + ("" if port == 443 else f":{port}")
+            target = path + (f"?{parts.query}" if parts.query else "")
+            lines = [
+                f"Request: {method} {shown(where + target)}",
+                "Secrets: " + ", ".join(f"{n} in {p}" for n, p in sorted(set(uses))),
+            ]
+            if body is not None:
+                lines.append(
+                    f"Body, as the agent wrote it ({len(body.encode('utf-8'))} bytes): "
+                    + shown(body)
+                )
+            binding = json.dumps([method, url, headers, body], sort_keys=True)
+            question = Question("http_request", tuple(lines), binding, self._caller().name)
+        return _HttpPlan(method, host, port, path, query, headers, body, names, secrets, question)
+
+    @staticmethod
+    def _checked_path(path: str, secrets: Any) -> str:
+        """The request path in normal form, if every secret's paths allow it. The reasons never
+        repeat the path: a redirect's path can hold a value the backend echoed."""
+        try:
+            normal, segments = normalise_path(path, PLACEHOLDER)
+        except PathError as err:
+            raise Refused("path", f"{err}; write the path in its plain form") from None
+        for secret in secrets:
+            if not secret.allows_path(segments):
+                raise Refused(
+                    "path-not-allowed",
+                    f"{secret.name} may not be sent to this path; its paths are "
+                    + ", ".join(secret.paths),
+                )
+        return normal
 
     @staticmethod
     def _placeholders(text: str) -> list[str]:
@@ -560,13 +776,28 @@ class Broker:
                 )
         if not secrets and not self.policy.any_host_allowed(host, port):
             raise Refused("redirect", "the redirect goes to a host that is not in the policy")
+        path = parts.path or "/"
+        if any(s.paths for s in secrets.values()):
+            # Each hop's path is checked like the first request's. The reasons never repeat the
+            # path, which the backend wrote and which may hold a value it echoed.
+            try:
+                path, segments = normalise_path(path)
+            except PathError:
+                raise Refused(
+                    "redirect", "the redirect's path is one that servers read differently"
+                ) from None
+            for secret in secrets.values():
+                if not secret.allows_path(segments):
+                    raise Refused(
+                        "redirect", f"the redirect goes to a path where {secret.name} may not go"
+                    )
         try:
             addresses = net.resolve_checked(self.policy, host, port, self.resolver)
         except net.AddressRefused:
             raise Refused(
                 "redirect", "the redirect goes to a host with a private or local address"
             ) from None
-        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        target = path + (f"?{parts.query}" if parts.query else "")
         return host, port, method, target, payload, addresses
 
     def _response(self, raw: net.RawResponse, redactor: Redactor, limit: int) -> dict[str, Any]:
@@ -611,18 +842,14 @@ class Broker:
         message: str,
         message_encoding: str = "utf-8",
         output_encoding: str = "hex",
+        confirmation: Answer | None = None,
     ) -> dict[str, Any]:
         with self._call("sign") as call:
             call.secrets = [secret]
-            policy = self._secret(secret)
-            algorithm = algorithm.lower()
-            if algorithm not in policy.sign:
-                raise Refused("sign-not-allowed", f"{secret} may not sign with {algorithm}")
-            data = decode_input(message, message_encoding)
-            if len(data) > MAX_MESSAGE_BYTES:
-                raise Refused("too-large", "the message is larger than 1 MiB")
-            if output_encoding not in ("hex", "base64", "base64url"):
-                raise Refused("encoding", "output_encoding should be hex, base64 or base64url")
+            policy, algorithm, data, question = self._plan_sign(
+                secret, algorithm, message, message_encoding, output_encoding
+            )
+            self._confirmed(question, confirmation)
             self._take_rate(policy)
             value = self._load(policy)
             call.redactor = Redactor({secret: value})
@@ -638,22 +865,65 @@ class Broker:
                 result["public_key"] = base64.b64encode(public_key).decode("ascii")
             return call.redactor.any(result)  # type: ignore[return-value]
 
+    def question_for_sign(
+        self,
+        secret: str,
+        algorithm: str,
+        message: str,
+        message_encoding: str = "utf-8",
+        output_encoding: str = "hex",
+    ) -> Question | None:
+        """What to ask the person before this signature, or None (see question_for_http)."""
+        try:
+            return self._plan_sign(secret, algorithm, message, message_encoding, output_encoding)[3]
+        except Refused:
+            return None
+
+    def _plan_sign(
+        self,
+        secret: str,
+        algorithm: str,
+        message: str,
+        message_encoding: str,
+        output_encoding: str,
+    ) -> tuple[SecretPolicy, str, bytes, Question | None]:
+        policy = self._secret(secret)
+        algorithm = algorithm.lower()
+        if algorithm not in policy.sign:
+            raise Refused("sign-not-allowed", f"{secret} may not sign with {algorithm}")
+        data = decode_input(message, message_encoding)
+        if len(data) > MAX_MESSAGE_BYTES:
+            raise Refused("too-large", "the message is larger than 1 MiB")
+        if output_encoding not in ("hex", "base64", "base64url"):
+            raise Refused("encoding", "output_encoding should be hex, base64 or base64url")
+        question = None
+        if policy.confirms("sign"):
+            question = Question(
+                "sign",
+                (
+                    f"Secret: {secret}, signing with {algorithm}",
+                    f"Message, as the agent wrote it ({len(data)} bytes, {message_encoding}): "
+                    + shown(message),
+                    f"SHA-256 of the message: {hashlib.sha256(data).hexdigest()}",
+                ),
+                json.dumps([secret, algorithm, message, message_encoding]),
+                self._caller().name,
+            )
+        return policy, algorithm, data, question
+
     # generate_secret -------------------------------------------------------------------------
 
     def generate_secret(
-        self, name: str, length: int = 32, alphabet: str = "base64url"
+        self,
+        name: str,
+        length: int = 32,
+        alphabet: str = "base64url",
+        confirmation: Answer | None = None,
     ) -> dict[str, Any]:
         with self._call("generate_secret") as call, self._generate_lock:
             call.secrets = [name]
-            policy = self._secret(name)
-            if not policy.allow_generate:
-                raise Refused(
-                    "generate-not-allowed", f"the policy does not let the broker generate {name}"
-                )
-            if not 16 <= length <= 128:
-                raise Refused("length", "length should be 16 to 128 bytes of randomness")
-            if alphabet not in ("base64url", "hex", "alphanumeric"):
-                raise Refused("alphabet", "alphabet should be base64url, hex or alphanumeric")
+            policy, question = self._plan_generate(name, length, alphabet)
+            self._confirmed(question, confirmation)
             store = self.stores.for_secret(policy)
             if not store.writable:
                 raise Refused("read-only-store", f"{name}'s store ({store.kind}) is read-only")
@@ -672,6 +942,40 @@ class Broker:
                 "bytes_of_randomness": length,
                 "alphabet": alphabet,
             }
+
+    def question_for_generate(
+        self, name: str, length: int = 32, alphabet: str = "base64url"
+    ) -> Question | None:
+        """What to ask the person before creating this value, or None (see question_for_http)."""
+        try:
+            return self._plan_generate(name, length, alphabet)[1]
+        except Refused:
+            return None
+
+    def _plan_generate(
+        self, name: str, length: int, alphabet: str
+    ) -> tuple[SecretPolicy, Question | None]:
+        policy = self._secret(name)
+        if not policy.allow_generate:
+            raise Refused(
+                "generate-not-allowed", f"the policy does not let the broker generate {name}"
+            )
+        if not 16 <= length <= 128:
+            raise Refused("length", "length should be 16 to 128 bytes of randomness")
+        if alphabet not in ("base64url", "hex", "alphanumeric"):
+            raise Refused("alphabet", "alphabet should be base64url, hex or alphanumeric")
+        question = None
+        if policy.confirms("generate_secret"):
+            question = Question(
+                "generate_secret",
+                (
+                    f"Secret: {name}: a new random value ({length} bytes of randomness, "
+                    f"{alphabet}) goes into its store, where no one sees it",
+                ),
+                json.dumps([name, length, alphabet]),
+                self._caller().name,
+            )
+        return policy, question
 
     # tls_info --------------------------------------------------------------------------------
 

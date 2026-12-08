@@ -24,9 +24,11 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 from secret_broker import policy as policy_module
+from secret_broker.approval import Approvals
 from secret_broker.http_auth import BearerAuth, TokenFile, new_token
 from secret_broker.redact import forms
 from secret_broker.server import build
+from secret_broker.stores import Stores
 
 TOOLS = {"list_secrets", "http_request", "sign", "generate_secret", "tls_info"}
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,7 +78,18 @@ def write_home(home: Path, backend, pki) -> Path:  # type: ignore[no-untyped-def
         "scrypt_n": 1024,
     }
     (home / "policy.toml").write_text(policy_module.dump(raw))
+    approve(home)
     return home
+
+
+def approve(home: Path) -> None:
+    """Approve the policy in `home` as a person would with `secret-broker policy approve`. The
+    record goes where the command line would put it: with this policy's file store, in the
+    encrypted file; with the keychain, in the test keyring file `broker_env` names."""
+    path = home / "policy.toml"
+    raw = policy_module.read_raw(path)
+    settings = policy_module.parse(raw).store
+    Approvals(path, settings, Stores(settings, home)).approve(raw)
 
 
 def broker_env(home: Path) -> dict[str, str]:

@@ -4,26 +4,30 @@
     secret-broker set NAME                    store a value, read from a hidden prompt or stdin
     secret-broker delete NAME                 remove a value
     secret-broker list                        the policy's secrets (names only)
-    secret-broker policy init|show|check|add|remove|path
+    secret-broker policy init|show|check|add|remove|approve|path
     secret-broker token new|list|revoke       the HTTP transport's callers, one token each
     secret-broker audit show|verify           read the audit log; check its hash chain
 
 Entering a value is deliberately not an MCP tool: a value typed into a conversation has already
 reached the model, its provider and the harness's logs. `set` reads it outside the conversation.
+`serve`, `set` and `delete` use only a policy a person approved (`policy approve`, in a terminal).
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import getpass
 import ipaddress
 import os
+import secrets
 import sys
+import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from secret_broker import __version__, callers, config
+from secret_broker import __version__, approval, callers, config
 from secret_broker import audit as audit_module
 from secret_broker import policy as policy_module
 from secret_broker.audit import Audit, AuditError
@@ -64,11 +68,22 @@ def audit_for(home: Path, policy: policy_module.Policy | None, anchor: str = "ke
     return Audit(path, anchor=audit_module.KeychainAnchor(service, path))
 
 
+def _load_approved(args: argparse.Namespace) -> tuple[Path, policy_module.Policy, Stores]:
+    """The policy, read once, if it is the one a person last approved; else PolicyError saying
+    what to run."""
+    home, path = _paths(args)
+    raw = policy_module.read_raw(path)
+    policy = policy_module.parse(raw)
+    stores = Stores(policy.store, home)
+    approval.Approvals(path, policy.store, stores).require(raw)
+    return home, policy, stores
+
+
 def broker_from(args: argparse.Namespace) -> Broker:
-    home, policy = _load(args)
+    home, policy, stores = _load_approved(args)
     config.ensure_home(home)
     audit = audit_for(home, policy, getattr(args, "audit_anchor", "keychain"))
-    return Broker(policy, Stores(policy.store, home), audit)
+    return Broker(policy, stores, audit)
 
 
 # serve -----------------------------------------------------------------------------------------
@@ -168,7 +183,9 @@ def read_value(name: str) -> str:
 
 
 def cmd_set(args: argparse.Namespace) -> int:
-    home, policy = _load(args)
+    # Only an approved policy says where values go: an edited one could name a store the
+    # editor can read.
+    home, policy, _ = _load_approved(args)
     secret = policy.secrets.get(args.name)
     if secret is None:
         print(
@@ -191,7 +208,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
     if args.name.lower().startswith(policy_module.RESERVED_PREFIX):
         print(f"{args.name} is the broker's own entry, not a secret", file=sys.stderr)
         return 2
-    home, policy = _load(args)
+    home, policy, _ = _load_approved(args)
     secret = policy.secrets.get(args.name) or policy_module.SecretPolicy(name=args.name)
     store = Stores(policy.store, home).for_secret(secret)
     removed = store.delete(args.name)
@@ -209,9 +226,72 @@ def cmd_list(args: argparse.Namespace) -> int:
 # policy ----------------------------------------------------------------------------------------
 
 
-def _write_policy(path: Path, raw: dict[str, Any]) -> None:
+def _write_policy(path: Path, raw: dict[str, Any]) -> dict[str, Any]:
+    """Write the policy, and return its data as it will read back (an empty table, for one, is
+    not written), which is what an approval must cover."""
+    text = policy_module.dump(raw)
     config.ensure_home(path.parent)
-    config.write_private(path, policy_module.dump(raw).encode("utf-8"))
+    config.write_private(path, text.encode("utf-8"))
+    return tomllib.loads(text)
+
+
+def _approvals(path: Path, raw: dict[str, Any]) -> approval.Approvals:
+    settings = policy_module.parse(raw).store
+    return approval.Approvals(path, settings, Stores(settings, path.parent))
+
+
+def _write_and_approve(path: Path, before: dict[str, Any] | None, after: dict[str, Any]) -> None:
+    """Write a change a person asked for on the command line, and approve it when they are at a
+    terminal and the policy was approved before it (so no edit made by something else rides
+    along). Otherwise the change waits for `policy approve`."""
+    after = _write_policy(path, after)
+    if not approval.person_present():
+        print(
+            "not approved yet: the broker uses it once a person runs "
+            "`secret-broker policy approve` in a terminal"
+        )
+        return
+    if before is not None and not _approvals(path, before).is_approved(before):
+        print(
+            "not approved yet: the policy also has changes that were never approved; review "
+            "them all with `secret-broker policy approve`"
+        )
+        return
+    _approvals(path, after).approve(after)
+    print("approved")
+
+
+def cmd_policy_approve(path: Path) -> int:
+    raw = policy_module.read_raw(path)
+    approvals = _approvals(path, raw)
+    if approvals.is_approved(raw):
+        print(f"{path} is approved; nothing changed since")
+        return 0
+    print("\n".join(approval.describe_changes(approvals.baseline(), raw)))
+    if not approval.person_present():
+        print(
+            "approving needs a person at a terminal: run `secret-broker policy approve` in one",
+            file=sys.stderr,
+        )
+        return 2
+    code = f"{secrets.randbelow(10_000):04d}"
+    try:
+        typed = input(f"\nTo approve this policy, type: approve {code}\n> ")
+    except EOFError:
+        typed = ""
+    if typed.strip() != f"approve {code}":
+        print("not approved", file=sys.stderr)
+        return 1
+    if policy_module.read_raw(path) != raw:
+        print(
+            "the policy file changed while you were reading it; nothing was approved: run "
+            "`secret-broker policy approve` again",
+            file=sys.stderr,
+        )
+        return 1
+    approvals.approve(raw)
+    print(f"approved {path}")
+    return 0
 
 
 def cmd_policy(args: argparse.Namespace) -> int:
@@ -223,9 +303,11 @@ def cmd_policy(args: argparse.Namespace) -> int:
         if path.exists() and not args.force:
             print(f"{path} exists; use --force to replace it", file=sys.stderr)
             return 2
-        _write_policy(path, STARTER_POLICY)
         print(f"wrote {path}")
+        _write_and_approve(path, None, STARTER_POLICY)
         return 0
+    if args.action == "approve":
+        return cmd_policy_approve(path)
     raw = policy_module.read_raw(path)
     if args.action == "show":
         print(path.read_text(encoding="utf-8"), end="")
@@ -233,20 +315,32 @@ def cmd_policy(args: argparse.Namespace) -> int:
     if args.action == "check":
         policy = policy_module.parse(raw)
         print(f"{path}: {len(policy.secrets)} secret(s), no problems")
+        try:
+            approved = _approvals(path, raw).is_approved(raw)
+        except StoreError as err:
+            print(f"whether it is approved could not be read: {err}")
+        else:
+            print(
+                "approved"
+                if approved
+                else "not approved: run `secret-broker policy approve` in a terminal"
+            )
         return 0
-    secrets = raw.setdefault("secrets", {})
+    before = copy.deepcopy(raw)
+    secrets_raw = raw.setdefault("secrets", {})
     if args.action == "remove":
-        if secrets.pop(args.name, None) is None:
+        if secrets_raw.pop(args.name, None) is None:
             print(f"{args.name} is not in the policy", file=sys.stderr)
             return 2
-        _write_policy(path, raw)
         print(f"removed {args.name} from the policy (its value, if any, is still in its store)")
+        _write_and_approve(path, before, raw)
         return 0
     # add: create the secret, or add to its lists
-    entry = secrets.setdefault(args.name, {})
+    entry = secrets_raw.setdefault(args.name, {})
     for key, values in (
         ("hosts", args.host),
         ("methods", [m.upper() for m in args.method or []]),
+        ("paths", args.path),
         ("placements", args.placement),
         ("sign", args.sign),
     ):
@@ -259,13 +353,23 @@ def cmd_policy(args: argparse.Namespace) -> int:
         ("aws_secret_id", args.aws_secret_id),
         ("aws_json_key", args.aws_json_key),
         ("key_encoding", args.key_encoding),
+        ("confirm", args.confirm),
     ):
         if value is not None:
             entry[key] = value
     if args.allow_generate:
         entry["allow_generate"] = True
-    _write_policy(path, raw)
+    writes = sorted(set(entry.get("methods", [])) & policy_module.WRITE_METHODS)
+    if writes and "confirm" not in entry:
+        # A secret that may change things asks the person first, unless they said otherwise.
+        entry["confirm"] = "writes"
+        print(
+            f"{args.name} may be sent with {', '.join(writes)}: each such call asks you first "
+            '(confirm = "writes"); --confirm never turns that off'
+        )
+    policy_module.parse(raw)  # a mistake is reported before anything is written
     print(f"updated {args.name} in {path}")
+    _write_and_approve(path, before, raw)
     return 0
 
 
@@ -391,8 +495,8 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("list", help="the policy's secrets, names only")
     s.set_defaults(func=cmd_list)
 
-    s = sub.add_parser("policy", help="read or change the policy file")
-    s.add_argument("action", choices=["init", "show", "check", "add", "remove", "path"])
+    s = sub.add_parser("policy", help="read, change or approve the policy file")
+    s.add_argument("action", choices=["init", "show", "check", "add", "remove", "approve", "path"])
     s.add_argument("name", nargs="?")
     s.add_argument("--force", action="store_true", help="init: replace an existing policy")
     s.add_argument("--description")
@@ -401,7 +505,19 @@ def parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--method", action="append", help="add: an HTTP method it may be sent with")
     s.add_argument(
+        "--path",
+        action="append",
+        help="add: a path it may be sent to: /v1/items, /v1/*/items (* is one segment) or "
+        "/v1/items/** (and everything below); default any path",
+    )
+    s.add_argument(
         "--placement", action="append", help="add: header:<Name>, query:<param>, body or path"
+    )
+    s.add_argument(
+        "--confirm",
+        choices=policy_module.CONFIRM,
+        help="add: ask the person before a call: never, writes (default when a method other "
+        "than GET, HEAD or OPTIONS is allowed) or always",
     )
     s.add_argument(
         "--sign", action="append", help="add: hmac-sha256, hmac-sha512, ed25519, ml-dsa-65"

@@ -254,8 +254,15 @@ class Handler(BaseHTTPRequestHandler):
         elif parts.path == "/store":  # keeps the body; any host name of the backend reads it
             self.stored[query["id"]] = body
             self._send(201, b"stored\n", {"Content-Type": "text/plain"})
-        elif parts.path == "/fetch":
-            self._send(200, self.stored.get(query["id"], b""), {"Content-Type": "text/plain"})
+        elif parts.path == "/fetch":  # serves ranges, as object stores and file servers do
+            data = self.stored.get(query["id"], b"")
+            wanted = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range") or "")
+            if wanted:
+                first, last = int(wanted[1]), min(int(wanted[2]), len(data) - 1)
+                headers = {"Content-Type": "text/plain", "Content-Range": f"bytes {first}-{last}"}
+                self._send(206, data[first : last + 1], headers)
+            else:
+                self._send(200, data, {"Content-Type": "text/plain"})
         elif parts.path == "/decoded":  # an API that takes base64 and serves the decoded bytes
             data = base64.urlsafe_b64decode(secret + "=" * (-len(secret) % 4))
             self._send(200, data, {"Content-Type": "application/octet-stream"})

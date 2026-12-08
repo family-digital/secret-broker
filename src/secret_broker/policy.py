@@ -14,7 +14,9 @@ The policy file is TOML and holds no secret values. Everything it does not allow
     hosts = ["api.acme.example"]
     methods = ["GET"]
     placements = ["header:Authorization"]
+    paths = ["/v1/items/**"]                   # only these paths; default: any path
     rate_limit = "60/minute"
+    confirm = "writes"                         # ask the person first: never | writes | always
 """
 
 from __future__ import annotations
@@ -22,24 +24,109 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+import string
 import tomllib
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+# Every pattern ends in \Z, not $: $ also matches before a final newline.
+NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 # Names the broker uses for its own entries in a store (the encrypted file's key).
 RESERVED_PREFIX = "__secret_broker"
 HOST = re.compile(
     r"^(?P<host>(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)"
-    r"(?::(?P<port>[0-9]{1,5}))?$"
+    r"(?::(?P<port>[0-9]{1,5}))?\Z"
 )
-HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
-QUERY_NAME = re.compile(r"^[A-Za-z0-9._~-]+$")
-RATE = re.compile(r"^(?P<count>[0-9]+)/(?P<unit>second|minute|hour|day)$")
+HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+QUERY_NAME = re.compile(r"^[A-Za-z0-9._~-]+\Z")
+RATE = re.compile(r"^(?P<count>[0-9]+)/(?P<unit>second|minute|hour|day)\Z")
 RATE_SECONDS = {"second": 1, "minute": 60, "hour": 3600, "day": 86400}
 
+# Request headers. The broker sends only headers it allows: these, the headers any secret is
+# placed in, and those the policy's `request_headers` names.
+DEFAULT_REQUEST_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-language",
+        "cache-control",
+        "content-language",
+        "content-type",
+        "idempotency-key",
+        "if-match",
+        "if-modified-since",
+        "if-none-match",
+        "if-unmodified-since",
+        "prefer",
+        "user-agent",
+        "x-request-id",
+    }
+)
+# Headers the broker sets itself.
+BROKER_SETS = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "te",
+        "upgrade",
+        "expect",
+        "accept-encoding",
+        "proxy-authorization",
+        "proxy-connection",
+    }
+)
+# Headers never sent, whatever the policy says, and why: a range reads a stored value back in
+# pieces that redaction cannot recognise; a method override runs a request with a method the
+# secret's `methods` do not allow.
+NEVER_SENT = {
+    "range": "a range reads a stored value back in pieces that redaction cannot recognise",
+    "if-range": "a range reads a stored value back in pieces that redaction cannot recognise",
+    "x-http-method-override": "it changes the method the server runs",
+    "x-http-method": "it changes the method the server runs",
+    "x-method-override": "it changes the method the server runs",
+}
+
+# Wildcard hosts may not stand for a public suffix: a top-level domain, a country's shared
+# second level (co.uk, com.au), or a well-known domain where anyone can get a subdomain. This is
+# a short rule, not the Public Suffix List (which would add a dependency and change monthly);
+# limit 8 of the threat model still applies to every wildcard.
+SHARED_SECOND_LEVEL = frozenset(
+    {"ac", "co", "com", "edu", "go", "gob", "gov", "gv", "ltd", "mil", "ne", "net", "nic"}
+    | {"or", "org", "plc"}
+)
+SHARED_DOMAINS = frozenset(
+    {
+        "amazonaws.com",
+        "appspot.com",
+        "azurewebsites.net",
+        "blogspot.com",
+        "cloudfront.net",
+        "firebaseapp.com",
+        "fly.dev",
+        "github.io",
+        "gitlab.io",
+        "glitch.me",
+        "herokuapp.com",
+        "netlify.app",
+        "ngrok-free.app",
+        "ngrok.io",
+        "onrender.com",
+        "pages.dev",
+        "vercel.app",
+        "web.app",
+        "workers.dev",
+    }
+)
+
 METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+# Methods that change something on the server (RFC 9110 calls the others safe).
+WRITE_METHODS = METHODS - {"GET", "HEAD", "OPTIONS"}
+# When the broker asks the person before a call that uses the secret.
+CONFIRM = ("never", "writes", "always")
 SIGN_ALGORITHMS = frozenset({"hmac-sha256", "hmac-sha512", "ed25519", "ml-dsa-65"})
 KEY_ENCODINGS = frozenset({"utf-8", "base64", "hex"})
 STORES = frozenset({"keychain", "file", "aws"})
@@ -52,6 +139,10 @@ class PolicyError(ValueError):
     """The policy file is missing, unreadable or wrong. The message names the problem."""
 
 
+class PathError(ValueError):
+    """A request path that servers could read as different paths. The message says why."""
+
+
 @dataclass(frozen=True)
 class SecretPolicy:
     name: str
@@ -59,16 +150,33 @@ class SecretPolicy:
     hosts: tuple[str, ...] = ()
     methods: tuple[str, ...] = ("GET",)
     placements: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ()
     rate_limit: str | None = None
     sign: tuple[str, ...] = ()
     key_encoding: str = "utf-8"
     allow_generate: bool = False
+    confirm: str = "never"
     store: str | None = None
     aws_secret_id: str | None = None
     aws_json_key: str | None = None
 
     def allows_host(self, host: str, port: int) -> bool:
         return host_allowed(self.hosts, host, port)
+
+    def allows_path(self, segments: tuple[str | None, ...]) -> bool:
+        """Whether a request path, as normalise_path splits it, is one of this secret's paths.
+        A secret with no paths may go to any path."""
+        if not self.paths:
+            return True
+        return any(path_matches(path_pattern(p), segments) for p in self.paths)
+
+    def confirms(self, tool: str, method: str | None = None) -> bool:
+        """Whether the person is asked before `tool` uses this secret (with `method`)."""
+        if self.confirm == "always":
+            return True
+        if self.confirm == "writes":
+            return tool != "http_request" or method in WRITE_METHODS
+        return False
 
     def allows_placement(self, placement: str) -> bool:
         kind, _, detail = placement.partition(":")
@@ -115,6 +223,8 @@ class Policy:
     timeout_seconds: float = 20.0
     max_redirects: int = 5
     response_headers: tuple[str, ...] = ()
+    request_headers: tuple[str, ...] = ()
+    confirm_timeout_seconds: float = 120.0
     store: StoreSettings = field(default_factory=StoreSettings)
 
     def any_host_allowed(self, host: str, port: int) -> bool:
@@ -122,6 +232,18 @@ class Policy:
         if host_allowed(self.allowed_hosts, host, port):
             return True
         return any(s.allows_host(host, port) for s in self.secrets.values())
+
+    def allows_request_header(self, name: str) -> bool:
+        """Whether a request may send this header: the default set, `request_headers`, or a
+        header some secret is placed in. Headers in NEVER_SENT or BROKER_SETS never are."""
+        lower = name.lower()
+        if lower in NEVER_SENT or lower in BROKER_SETS:
+            return False
+        if lower in DEFAULT_REQUEST_HEADERS or lower in self.request_headers:
+            return True
+        return any(
+            p.lower() == f"header:{lower}" for s in self.secrets.values() for p in s.placements
+        )
 
 
 def split_host(pattern: str) -> tuple[str, int]:
@@ -132,6 +254,25 @@ def split_host(pattern: str) -> tuple[str, int]:
     if not 0 < port < 65536:
         raise PolicyError(f"not a port: {pattern!r}")
     return m["host"], port
+
+
+def _host_pattern(where: str, pattern: str) -> None:
+    """Check a host pattern from the policy, and refuse a wildcard over a public suffix."""
+    host, _ = split_host(pattern)
+    if not host.startswith("*."):
+        return
+    suffix = host[2:]
+    labels = suffix.split(".")
+    shared = (
+        len(labels) == 1
+        or (len(labels) == 2 and len(labels[1]) == 2 and labels[0] in SHARED_SECOND_LEVEL)
+        or any(suffix == d or suffix.endswith("." + d) for d in SHARED_DOMAINS)
+    )
+    if shared:
+        raise PolicyError(
+            f"{where}: {pattern!r} stands for every name under a public suffix, where anyone "
+            "can get one: name the exact host instead"
+        )
 
 
 def host_allowed(patterns: tuple[str, ...], host: str, port: int) -> bool:
@@ -147,6 +288,148 @@ def host_allowed(patterns: tuple[str, ...], host: str, port: int) -> bool:
         elif p_host == host:
             return True
     return False
+
+
+# Paths ------------------------------------------------------------------------------------------
+#
+# A secret's `paths` are matched against the path the backend will see. Servers disagree about
+# dot segments, repeated slashes, encoded slashes and backslashes, `;` parameters, double encoding
+# and characters that fold to these, so a request whose path holds any of them is refused rather
+# than guessed at. What is left is compared in one normal form: escapes of unreserved characters
+# decoded (`%61` is `a`), other escapes in upper case, case otherwise kept (paths are
+# case-sensitive; a server that ignores case reads an allowed path as itself, so it gains nothing),
+# and one trailing slash ignored.
+
+UNRESERVED = frozenset(string.ascii_letters + string.digits + "-._~")
+# What a segment may hold as written: RFC 3986's pchar without ";" (servers that read path
+# parameters cut a segment there) and "%" (read as escapes).
+SEGMENT_CHARS = UNRESERVED | frozenset("!$&'()*+,=:@")
+# Escapes refused in a path: an encoded slash, backslash, percent (double encoding) or semicolon,
+# which servers decode differently, and control characters.
+REFUSED_ESCAPES = frozenset({0x2F, 0x5C, 0x25, 0x3B, 0x7F, *range(0x20)})
+
+
+def _segment(text: str, whole: bool = True) -> str:
+    """A path segment (or, with whole=False, a piece of one beside a placeholder) in normal form.
+    Raises PathError for anything servers read differently."""
+    out: list[str] = []
+    raw = bytearray()
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c == "%":
+            digits = text[i + 1 : i + 3]
+            if len(digits) != 2 or not all(d in string.hexdigits for d in digits):
+                raise PathError("the path holds a % that is not followed by two hex digits")
+            byte = int(digits, 16)
+            if byte in REFUSED_ESCAPES:
+                raise PathError(
+                    "the path holds an encoded slash, backslash, percent sign, semicolon or "
+                    "control character, which servers decode differently"
+                )
+            raw.append(byte)
+            out.append(chr(byte) if chr(byte) in UNRESERVED else f"%{byte:02X}")
+            i += 3
+            continue
+        if c == "\\":
+            raise PathError("the path holds a backslash, which some servers read as a slash")
+        if c == ";":
+            raise PathError("the path holds ';', where some servers cut a segment")
+        if c not in SEGMENT_CHARS:
+            raise PathError("the path holds a character that does not belong in a URL path")
+        raw.append(ord(c))
+        out.append(c)
+        i += 1
+    try:
+        decoded = bytes(raw).decode("utf-8")
+    except UnicodeDecodeError:
+        raise PathError("the path holds escapes that are not valid UTF-8") from None
+    folded = unicodedata.normalize("NFKC", decoded)
+    if any(c in folded for c in "/\\;"):
+        raise PathError("the path holds a character that some servers read as '/', '\\' or ';'")
+    if whole and not (decoded.strip(". ") and folded.strip(". ")):
+        raise PathError("the path holds a '.' or '..' segment, which servers resolve differently")
+    return "".join(out)
+
+
+def normalise_path(
+    path: str, placeholder: re.Pattern[str] | None = None
+) -> tuple[str, tuple[str | None, ...]]:
+    """A request path in normal form, and its segments for matching.
+
+    A segment that holds a placeholder (found by `placeholder`) keeps it, and its entry in the
+    segments is None: only `*` or `**` match it. Raises PathError for a path servers could read
+    as different paths.
+    """
+    path = path or "/"
+    if not path.startswith("/"):
+        raise PathError("the path does not start with /")
+    parts = path.split("/")[1:]
+    out: list[str] = []
+    segments: list[str | None] = []
+    for index, part in enumerate(parts):
+        if part == "":
+            if index == len(parts) - 1:
+                out.append("")  # one trailing slash: sent, and ignored for matching
+                continue
+            raise PathError("the path holds an empty segment (//), which servers read differently")
+        if placeholder is not None and placeholder.search(part):
+            pieces: list[str] = []
+            last = 0
+            for m in placeholder.finditer(part):
+                if m.start() > last:
+                    pieces.append(_segment(part[last : m.start()], whole=False))
+                pieces.append(m.group(0))
+                last = m.end()
+            if last < len(part):
+                pieces.append(_segment(part[last:], whole=False))
+            out.append("".join(pieces))
+            segments.append(None)
+            continue
+        normal = _segment(part)
+        out.append(normal)
+        segments.append(normal)
+    return "/" + "/".join(out), tuple(segments)
+
+
+def path_pattern(text: str) -> tuple[str, ...]:
+    """A policy path as segments: literal (in normal form), `*` (one segment) or a last `**` (any
+    number of segments, none included). Raises PolicyError naming the problem."""
+    if not text.startswith("/"):
+        raise PolicyError(f"path {text!r} should start with /")
+    parts = text.split("/")[1:]
+    if parts and parts[-1] == "":
+        parts = parts[:-1]
+    out: list[str] = []
+    for index, part in enumerate(parts):
+        if part == "**":
+            if index != len(parts) - 1:
+                raise PolicyError(f"path {text!r}: ** may only end a path")
+        elif part == "*":
+            pass
+        elif "*" in part:
+            raise PolicyError(f"path {text!r}: * stands for a whole segment, as in /v1/*/items")
+        elif part == "":
+            raise PolicyError(f"path {text!r} holds an empty segment (//)")
+        else:
+            try:
+                part = _segment(part)
+            except PathError as err:
+                raise PolicyError(f"path {text!r}: {err}") from None
+        out.append(part)
+    return tuple(out)
+
+
+def path_matches(pattern: tuple[str, ...], segments: tuple[str | None, ...]) -> bool:
+    """Whether a request path's segments match a policy path's."""
+    for index, p in enumerate(pattern):
+        if p == "**":
+            return True
+        if index >= len(segments):
+            return False
+        if p != "*" and segments[index] != p:
+            return False
+    return len(pattern) == len(segments)
 
 
 def _strings(where: str, key: str, value: Any) -> tuple[str, ...]:
@@ -172,7 +455,7 @@ def _placement(where: str, placement: str) -> str:
     if kind in ("body", "path") and not sep:
         return kind
     if kind == "header" and HEADER_NAME.match(detail):
-        if detail.lower() in ("host", "content-length", "transfer-encoding", "connection"):
+        if detail.lower() in BROKER_SETS or detail.lower() in NEVER_SENT:
             raise PolicyError(f"{where}: a secret cannot be placed in the {detail} header")
         return placement
     if kind == "query" and QUERY_NAME.match(detail):
@@ -198,10 +481,12 @@ def _secret(name: str, raw: Any) -> SecretPolicy:
             "hosts",
             "methods",
             "placements",
+            "paths",
             "rate_limit",
             "sign",
             "key_encoding",
             "allow_generate",
+            "confirm",
             "store",
             "aws_secret_id",
             "aws_json_key",
@@ -209,7 +494,7 @@ def _secret(name: str, raw: Any) -> SecretPolicy:
     )
     hosts = _strings(where, "hosts", raw.get("hosts", []))
     for h in hosts:
-        split_host(h)
+        _host_pattern(where, h)
     methods = tuple(m.upper() for m in _strings(where, "methods", raw.get("methods", ["GET"])))
     bad = sorted(set(methods) - METHODS)
     if bad:
@@ -217,6 +502,15 @@ def _secret(name: str, raw: Any) -> SecretPolicy:
     placements = tuple(
         _placement(where, p) for p in _strings(where, "placements", raw.get("placements", []))
     )
+    paths = _strings(where, "paths", raw.get("paths", []))
+    for p in paths:
+        try:
+            path_pattern(p)
+        except PolicyError as err:
+            raise PolicyError(f"{where}: {err}") from None
+    confirm = raw.get("confirm", "never")
+    if confirm not in CONFIRM:
+        raise PolicyError(f"{where}: confirm should be one of {', '.join(CONFIRM)}")
     rate = raw.get("rate_limit")
     if rate is not None and not (isinstance(rate, str) and RATE.match(rate)):
         raise PolicyError(f"{where}: rate_limit should look like 60/minute")
@@ -241,10 +535,12 @@ def _secret(name: str, raw: Any) -> SecretPolicy:
         hosts=hosts,
         methods=methods,
         placements=placements,
+        paths=paths,
         rate_limit=rate,
         sign=sign,
         key_encoding=key_encoding,
         allow_generate=allow_generate,
+        confirm=confirm,
         store=store,
         aws_secret_id=raw.get("aws_secret_id"),
         aws_json_key=raw.get("aws_json_key"),
@@ -296,6 +592,8 @@ def parse(raw: dict[str, Any]) -> Policy:
             "timeout_seconds",
             "max_redirects",
             "response_headers",
+            "request_headers",
+            "confirm_timeout_seconds",
             "store",
         },
     )
@@ -307,7 +605,7 @@ def parse(raw: dict[str, Any]) -> Policy:
     secrets = {name: _secret(name, value) for name, value in secrets_raw.items()}
     allowed_hosts = _strings("policy", "allowed_hosts", raw.get("allowed_hosts", []))
     for h in allowed_hosts:
-        split_host(h)
+        _host_pattern("allowed_hosts", h)
     allow_private = _strings("policy", "allow_private", raw.get("allow_private", []))
     for entry in allow_private:
         if "/" in entry or _is_ip(entry):
@@ -316,17 +614,28 @@ def parse(raw: dict[str, Any]) -> Policy:
             except ValueError as err:
                 raise PolicyError(f"allow_private: not a network: {entry!r}") from err
         else:
-            split_host(entry)
+            _host_pattern("allow_private", entry)
     headers = tuple(
         h.lower() for h in _strings("policy", "response_headers", raw.get("response_headers", []))
     )
     if set(headers) & NEVER_RETURNED:
         raise PolicyError(f"response_headers: never returned: {', '.join(sorted(NEVER_RETURNED))}")
+    request_headers = tuple(
+        h.lower() for h in _strings("policy", "request_headers", raw.get("request_headers", []))
+    )
+    for h in request_headers:
+        if not HEADER_NAME.match(h):
+            raise PolicyError(f"request_headers: not a header name: {h!r}")
+        if h in BROKER_SETS:
+            raise PolicyError(f"request_headers: the broker sets {h} itself")
+        if h in NEVER_SENT:
+            raise PolicyError(f"request_headers: {h} is never sent: {NEVER_SENT[h]}")
     numbers = {}
     for key, default, low, high in (
         ("max_response_bytes", 65536, 1024, 10 * 1024 * 1024),
         ("timeout_seconds", 20.0, 1, 300),
         ("max_redirects", 5, 0, 20),
+        ("confirm_timeout_seconds", 120, 1, 1800),
     ):
         value = raw.get(key, default)
         if (
@@ -348,6 +657,8 @@ def parse(raw: dict[str, Any]) -> Policy:
         timeout_seconds=float(numbers["timeout_seconds"]),
         max_redirects=int(numbers["max_redirects"]),
         response_headers=headers,
+        request_headers=request_headers,
+        confirm_timeout_seconds=float(numbers["confirm_timeout_seconds"]),
         store=_store(raw.get("store", {})),
     )
 
@@ -386,6 +697,8 @@ _TOP_ORDER = (
     "timeout_seconds",
     "max_redirects",
     "response_headers",
+    "request_headers",
+    "confirm_timeout_seconds",
 )
 
 
@@ -395,15 +708,17 @@ def _value(value: Any) -> str:
     if isinstance(value, int | float):
         return repr(value)
     if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
+        # JSON's escapes are TOML's, but JSON leaves DEL unescaped and TOML forbids it.
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
     if isinstance(value, list | tuple):
         return "[" + ", ".join(_value(v) for v in value) + "]"
     raise PolicyError(f"cannot write {type(value).__name__} to the policy")
 
 
 def dump(raw: dict[str, Any]) -> str:
-    """The TOML text of a policy's data (the subset of TOML a policy uses)."""
-    parse(raw)  # never write a policy that would not load
+    """The TOML text of a policy's data (the subset of TOML a policy uses). Raises PolicyError
+    rather than return text that would not load as the same policy."""
+    parse(raw)
     lines = [
         "# secret-broker policy. It holds no secret values: set those with `secret-broker set`."
     ]
@@ -416,4 +731,12 @@ def dump(raw: dict[str, Any]) -> str:
     for name, secret in raw.get("secrets", {}).items():
         lines += ["", f"[secrets.{name}]"]
         lines += [f"{k} = {_value(v)}" for k, v in secret.items() if v is not None]
-    return "\n".join(lines) + "\n"
+    text = "\n".join(lines) + "\n"
+    try:
+        text.encode("utf-8")
+        written = tomllib.loads(text)
+    except (UnicodeEncodeError, tomllib.TOMLDecodeError):
+        raise PolicyError("the policy holds text that cannot be written as TOML") from None
+    if parse(written) != parse(raw):
+        raise PolicyError("the policy would not read back as written")
+    return text
