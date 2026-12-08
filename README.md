@@ -71,6 +71,10 @@ secret-broker policy add ACME_TOKEN \
 secret-broker set ACME_TOKEN                   # hidden prompt, asked twice; or pipe it on stdin
 ```
 
+secret-broker is not published on PyPI: the PyPI package named `secret-broker` is an unrelated
+project (checked 2026-12-08), so install with `install.sh` as above, never with
+`pip install secret-broker`.
+
 The broker runs beside your credentials, so `install.sh` puts exactly the packages in `uv.lock`
 into an environment of its own (`~/.local/share/secret-broker`, made afresh each time), each file
 checked against its hash. It builds the broker's wheel with a build backend pinned the same way,
