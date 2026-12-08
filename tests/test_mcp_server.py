@@ -63,6 +63,58 @@ async def test_a_refusal_is_an_error_result(setup) -> None:
     assert "only https" in result.content[0].text
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"p": "{{secret:BODY_PASS}}"}',
+        '[{"p":"{{secret:BODY_PASS}}"},  1.0e0]',
+        '"{{secret:BODY_PASS}}"',
+        "null",
+        "",
+        None,
+    ],
+)
+async def test_a_body_reaches_the_backend_as_the_agent_wrote_it(setup, values, body) -> None:
+    # The SDK parses a string argument that holds JSON unless the parameter is annotated `str`
+    # and nothing else: under `str | None`, a JSON object or array body became an object, which
+    # failed validation, and "null" became no body. Each body here is sent byte for byte, its
+    # placeholder filled; no body (null) sends none, and "" an empty one.
+    async with Client(build(setup.broker)) as client:
+        result = await client.call_tool(
+            "http_request",
+            {
+                "method": "POST",
+                "url": setup.backend.url("/echo"),
+                "headers": {"Content-Type": "application/json"},
+                "body": body,
+            },
+        )
+    assert not result.is_error, result.content
+    assert result.structured_content["status"] == 200
+    sent = setup.backend.last
+    if body is None:
+        assert sent["body"] == ""
+        assert "content-length" not in sent["headers"]
+    else:
+        value = json.dumps(values["BODY_PASS"])[1:-1]
+        assert sent["body"] == body.replace("{{secret:BODY_PASS}}", value)
+        assert sent["headers"]["content-length"] == str(len(sent["body"].encode()))
+
+
+@pytest.mark.anyio
+async def test_the_body_is_still_advertised_as_a_string_or_null(setup) -> None:
+    async with Client(build(setup.broker)) as client:
+        tools = await client.list_tools()
+    schema = {t.name: t.input_schema for t in tools.tools}["http_request"]
+    assert schema["properties"]["body"] == {
+        "anyOf": [{"type": "string"}, {"type": "null"}],
+        "default": None,
+        "title": "Body",
+    }
+    assert "body" not in schema.get("required", [])
+
+
 def write_home(home: Path, backend, pki) -> Path:  # type: ignore[no-untyped-def]
     from tests.conftest import policy_raw
 

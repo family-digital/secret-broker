@@ -725,3 +725,61 @@ Entries up to 2026-12-08 come from the decision log of `family-digital/launchpad
   2026-12-08). That job is the one check of the broker's strongest setup, on the same runner image
   as the required Linux runs.
 - **Reversible:** Yes.
+
+### The licence names secret-broker
+- **What:** `LICENSE`'s Commons Clause line `Software:`, which named the tracker's project, becomes
+  `Software: secret-broker`. Nothing else in it changes: it is still
+  `family-digital/launchpad-tracker`'s licence word for word, MIT with the Commons Clause, the
+  same Licensor and copyright. `pyproject.toml` already agreed (`license =
+  "LicenseRef-MIT-Commons-Clause"`, `license-files = ["LICENSE"]`, no licence classifiers, the
+  Licensor as author), and so does the README's "Licence". A test checks the `Software:`,
+  `License:` and `Licensor:` lines against the package's name and author, and the package's
+  licence fields; it failed on the old line.
+- **Why:** The owner asked on 2026-12-08 for the tracker's licence. The `Software:` line says
+  which software the condition covers; copied verbatim, it named the tracker ("secret-broker is a
+  repository of its own", above, left it for the owner).
+- **Reversible:** For later versions, yes; copies already taken keep the terms they were taken
+  under.
+
+### Public on 2026-12-08, with the tracker's repository settings
+- **What:** The repository is made public once `family-digital/launchpad-tracker` stops carrying
+  its copy (`family-digital/launchpad-tracker#29`). Its settings match the tracker's:
+  - private vulnerability reporting (SECURITY.md's first route), secret scanning and push
+    protection;
+  - Dependabot alerts and security updates;
+  - Actions limited to GitHub's own and `astral-sh/setup-uv`, each pinned to a full commit SHA;
+  - the workflow token read-only, and unable to approve pull requests;
+  - no wiki and no projects, and squash merges only.
+
+  The history is published as it is: the authors of its first commits are already public in
+  `family-digital/launchpad-tracker`.
+- **Why:** The owner asked on 2026-12-08 to give it the tracker's licence, publish it ("open
+  source it"; under that licence it is source-available, as the README says), test it, take it out
+  of the tracker, and then make it public. Matching the tracker's settings means one policy for
+  both public repositories.
+- **Reversible:** The visibility can be set back to private, but what was published meanwhile
+  (clones, forks, caches) cannot be recalled.
+
+### SECURITY.md names GitHub's private reporting first
+- **What:** `SECURITY.md` and the threat model's "Reporting" name GitHub's private vulnerability
+  reporting first and the licensor's security mailbox second, as the tracker's `SECURITY.md`
+  does, and no longer say "once this repository is public".
+- **Why:** The repository is made public with private reporting turned on ("Public on
+  2026-12-08", above), so the wording written for a private repository would be stale on the day
+  it is read.
+- **Reversible:** Yes.
+
+### secret-broker: a request body reaches the backend as the agent wrote it
+- **What:** `http_request`'s `body` is annotated, for the MCP SDK, as `str` with a validator that
+  takes null (or no body given) as no body, and an input schema that still says a string or null.
+  Before, under `str | None`, the SDK (mcp 2.3.0) ran `json.loads` on the string first, as it does
+  for any parameter not annotated `str` alone: a JSON object or array body became an object and
+  failed validation ("Input should be a valid string"), and the body `null` was sent as no body.
+  Every JSON `POST`, `PUT` or `PATCH` through MCP failed. Tests send object, array, string,
+  `null`, empty and absent bodies through the SDK's client and check the bytes the backend
+  received, and that the advertised schema did not change. Found in an end-to-end run of the
+  installed broker before going public.
+- **Why:** The bytes matter: a body signed with `sign` must be sent as signed, so turning the
+  object back into JSON (other spacing, other number forms) was no fix. An empty body and no body
+  differ on the wire (`Content-Length: 0` or none), so null keeps meaning no body.
+- **Reversible:** Yes.
