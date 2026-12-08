@@ -225,17 +225,22 @@ def test_hash_file_round_trip(tmp_path: Path) -> None:
     assert "acme" not in hashes.read_text(encoding="utf-8").lower()
 
 
+# The tests below name their files relative to their own folder: on Windows that folder is under
+# the user's profile, and its full path would be a home directory path, a finding of its own.
+
+
 def test_a_directory_outside_git_is_walked(tmp_path: Path) -> None:
     (tmp_path / "app" / "src").mkdir(parents=True)
     (tmp_path / "app" / "node_modules").mkdir()
     (tmp_path / "app" / "src" / "a.js").write_text("const host = '8.8." + "8.8';\n")
     (tmp_path / "app" / "node_modules" / "b.js").write_text("const host = '8.8." + "8.8';\n")
     run = subprocess.run(
-        [sys.executable, str(TOOL), str(tmp_path / "app")], capture_output=True, text=True
+        [sys.executable, str(TOOL), "app"], capture_output=True, text=True, cwd=tmp_path
     )
     assert run.returncode == 1
-    assert "a.js:1: public IPv4 address" in run.stdout
-    assert "node_modules" not in run.stdout
+    lines = run.stdout.splitlines()
+    assert len(lines) == 1
+    assert lines[0].endswith("a.js:1: public IPv4 address: 8.8." + "8.8")
 
 
 def test_no_term_list_comes_with_the_tool() -> None:
@@ -254,13 +259,16 @@ def test_the_terms_are_the_files_given_else_those_the_variable_names(tmp_path: P
     assert leak_check.term_files([], {"LEAK_TERMS": ""}) == []
 
 
-def test_terms_come_from_each_hash_file_given_and_none_without_one(tmp_path: Path) -> None:
-    (tmp_path / "one.txt").write_text("AcmeCorp\n")
-    (tmp_path / "two.txt").write_text("Roadrunner\n")
-    one, two = tmp_path / "one.sha256", tmp_path / "two.sha256"
-    one.write_text(leak_check.hash_terms(tmp_path / "one.txt"))
-    two.write_text(leak_check.hash_terms(tmp_path / "two.txt"))
-    page = tmp_path / "page.js"
+def test_terms_come_from_each_hash_file_given_and_none_without_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("one.txt").write_text("AcmeCorp\n")
+    Path("two.txt").write_text("Roadrunner\n")
+    one, two = Path("one.sha256"), Path("two.sha256")
+    one.write_text(leak_check.hash_terms(Path("one.txt")))
+    two.write_text(leak_check.hash_terms(Path("two.txt")))
+    page = Path("page.js")
     page.write_text("AcmeCorp and the Roadrunner, at 8.8." + "4.4\n")
 
     def found(*terms: Path) -> list[str]:
@@ -286,9 +294,10 @@ def test_the_command_takes_terms_by_flag_or_variable_and_says_when_it_has_none(
     env = {k: v for k, v in os.environ.items() if k != "LEAK_TERMS"}
 
     def run(*args: str, **more: str) -> subprocess.CompletedProcess[str]:
-        app = str(tmp_path / "app")
-        command = [sys.executable, str(TOOL), *args, app]
-        return subprocess.run(command, capture_output=True, text=True, env={**env, **more})
+        command = [sys.executable, str(TOOL), *args, "app"]
+        return subprocess.run(
+            command, capture_output=True, text=True, env={**env, **more}, cwd=tmp_path
+        )
 
     flagged = run("--terms", str(hashes))
     assert flagged.returncode == 1
