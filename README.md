@@ -25,6 +25,12 @@ Read [docs/threat-model.md](docs/threat-model.md) before you rely on it: the bro
 out of the conversation, but an agent that may call a host with a secret can still use that
 secret's authority there.
 
+**The broker keeps values from the model only while the agent cannot run code as the broker's OS
+account.** With a shell on that account (Claude Code's Bash tool, for one), an agent can read the
+keychain or the encrypted file directly, change the policy, or replace the broker. So on the same
+account the broker stops accidental disclosure, not an agent that sets out to take a value. See
+[An agent with a shell](#an-agent-with-a-shell).
+
 ## Tools
 
 | Tool | What it does | Returns a value? |
@@ -96,6 +102,86 @@ The broker listens on loopback by default and refuses to listen anywhere else wi
 `--tls-cert` and `--tls-key`. Requests without a caller's token get 401 before they reach MCP;
 each caller may use only its own secrets ([HTTP callers](#http-callers)). See
 [docs/hosting.md](docs/hosting.md) for running one for a team.
+
+Off loopback, the broker accepts requests whose `Host` is a name or address in its certificate
+(not a wildcard), and prints the list at start; `--allowed-host` replaces it.
+
+## An agent with a shell
+
+An agent whose harness can run commands as your account (most can) can do what you can: read
+your keychain, run `secret-broker set` or `policy add`, edit `audit.log`, read the HTTP token from
+its client's configuration. The [threat model](docs/threat-model.md#first-an-agent-on-the-brokers-own-account)
+lists what was checked. Three things help, from weakest to strongest.
+
+**Know where you stand.** `secret-broker doctor` says whether the broker's directory belongs to
+the account it runs as (`same account`) or to another (`separated`), and lists what that account
+could do: read values, change the policy, the token or the log, change the broker's code. It
+shows owners and modes, never a value. `secret-broker doctor --strict` exits 1 when it finds
+anything, for scripts. Run it as the account the agent runs as.
+
+**Deny the obvious ways in, in the harness.** In Claude Code, in `~/.claude/settings.json` (or a
+project's `.claude/settings.json`), with the default paths:
+
+```json
+{
+  "permissions": {
+    "deny": [
+      "Read(~/.config/secret-broker/**)",
+      "Edit(~/.config/secret-broker/**)",
+      "Edit(~/.local/share/secret-broker/**)",
+      "Edit(~/.local/bin/secret-broker)",
+      "Read(~/Library/Keychains/**)",
+      "Bash(secret-broker set *)",
+      "Bash(secret-broker delete *)",
+      "Bash(secret-broker policy *)",
+      "Bash(secret-broker token *)",
+      "Bash(security find-generic-password *)",
+      "Bash(security dump-keychain *)",
+      "Edit(~/.claude/settings.json)",
+      "Edit(~/.claude/settings.local.json)",
+      "Edit(.claude/settings.json)",
+      "Edit(.claude/settings.local.json)",
+      "Edit(~/.claude.json)",
+      "Edit(.mcp.json)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "allowUnsandboxedCommands": false,
+    "filesystem": {
+      "denyRead": ["~/.config/secret-broker", "~/Library/Keychains"],
+      "denyWrite": ["~/.config/secret-broker", "~/.local/share/secret-broker", "~/.local/bin/secret-broker"]
+    }
+  }
+}
+```
+
+The deny rules stop Claude Code's own tools and the commands as written; the sandbox stops
+commands that read those folders some other way. On macOS 27, a keychain read from the broker's
+own Python found no value under a Seatbelt rule that denies reading `~/Library/Keychains`, the
+kind of rule the sandbox uses. It stops every sandboxed command's use of the login keychain, so
+`gh` or git's credential helper may fail inside the sandbox.
+
+The `Edit` rules keep the agent out of Claude Code's own settings and MCP configuration. A hook
+on `Elicitation` there can answer a [confirmation](#confirmation-by-the-person) without the person,
+and an MCP entry there decides which program runs as `secret-broker`. The sandbox already
+refuses commands' writes to those files (Claude Code's sandboxing documentation lists them as
+protected); the rules cover Claude Code's own edit tool. Check `/hooks` for an `Elicitation` hook
+you did not add.
+
+This is defence in depth, not a boundary. A command rule matches what is typed, not what runs
+(`python3 -c "import keyring; ..."` is not `security find-generic-password`), and a command run
+outside the sandbox, or a hole in it, gets everything again. Syntax checked with `claude doctor`
+of Claude Code 2.1.339 on 2026-12-08: it reports rules it cannot read, and reported none here.
+
+**Run the broker as another account.** [docs/separated-mode.md](docs/separated-mode.md): the
+broker runs as an account of its own from an install owned by root, and the agent's account
+reaches it through MCP only. CI sets this up on Linux and checks that the agent's account cannot
+read the broker's files, run anything else as it, change its code or reach its process. Another
+host or a container gives the same.
+
+At start, `serve` and `set` also turn core dumps off and refuse debuggers where the system allows
+it (threat model, limit 3).
 
 ## The policy
 

@@ -34,8 +34,48 @@ class Store(Protocol):
     def delete(self, name: str) -> bool: ...
 
 
+def platform_backend() -> Any:
+    """This system's keychain, as a `keyring` backend built here rather than chosen by keyring:
+    the macOS Keychain on macOS, the Credential Locker on Windows, the Secret Service elsewhere.
+    Settings keyring would take from the environment (KEYRING_PROPERTY_*, and KEYCHAIN_PATH on
+    macOS: another keychain file or collection) are dropped."""
+    import sys
+
+    if sys.platform == "darwin":
+        from keyring.backends.macOS import Keyring
+    elif sys.platform == "win32":
+        from keyring.backends.Windows import WinVaultKeyring as Keyring
+    else:
+        from keyring.backends.SecretService import Keyring
+    backend = Keyring()
+    vars(backend).clear()  # KEYRING_PROPERTY_* settings, set by KeyringBackend.__init__
+    if hasattr(Keyring, "keychain"):
+        backend.keychain = None  # KEYCHAIN_PATH, read when the macOS module was imported
+    return backend
+
+
+def keychain_backend() -> Any:
+    """The `keyring` backend for every keychain use in this process: values, the encrypted file's
+    key, the audit log's anchor. Chosen at the first use (the command line chooses it at start):
+    one already set in this process with keyring.set_keyring (as the tests do), else the one
+    PYTHON_KEYRING_BACKEND names, else platform_backend().
+
+    Never keyring's own choice, which also reads a keyringrc.cfg in the user's configuration
+    folder and puts its `keyring-path` on sys.path: a file that would run its code in every broker
+    started afterwards, from outside the broker's environment. The variable is kept, as the tests'
+    way to a keyring in a file: whoever sets the broker's environment can run code in it anyway
+    (PYTHONPATH), and the separated-mode launcher passes none of it.
+    """
+    import keyring.core
+
+    if keyring.core._keyring_backend is None:  # nothing set in this process yet
+        name = os.environ.get("PYTHON_KEYRING_BACKEND")
+        keyring.core.set_keyring(keyring.core.load_keyring(name) if name else platform_backend())
+    return keyring.core.get_keyring()
+
+
 class KeychainStore:
-    """The operating system's keychain, through the `keyring` package."""
+    """The operating system's keychain, through a fixed `keyring` backend (keychain_backend)."""
 
     kind = "keychain"
     writable = True
@@ -44,31 +84,26 @@ class KeychainStore:
         self.service = service
 
     def get(self, secret: SecretPolicy) -> str | None:
-        import keyring
-        import keyring.errors
-
         try:
-            return keyring.get_password(self.service, secret.name)
-        except keyring.errors.KeyringError as err:
+            return keychain_backend().get_password(self.service, secret.name)
+        except Exception as err:  # the backend's errors are its own; never their text
             raise StoreError(f"the keychain could not be read ({type(err).__name__})") from None
 
     def set(self, name: str, value: str) -> None:
-        import keyring
-        import keyring.errors
-
         try:
-            keyring.set_password(self.service, name, value)
-        except keyring.errors.KeyringError as err:
+            keychain_backend().set_password(self.service, name, value)
+        except Exception as err:
             raise StoreError(f"the keychain could not be written ({type(err).__name__})") from None
 
     def delete(self, name: str) -> bool:
-        import keyring
-        import keyring.errors
+        from keyring.errors import PasswordDeleteError
 
         try:
-            keyring.delete_password(self.service, name)
-        except keyring.errors.PasswordDeleteError:
+            keychain_backend().delete_password(self.service, name)
+        except PasswordDeleteError:
             return False
+        except Exception as err:
+            raise StoreError(f"the keychain could not be changed ({type(err).__name__})") from None
         return True
 
 
@@ -285,6 +320,18 @@ class AwsSecretsManagerStore:
         raise StoreError("values in the aws store are managed in AWS Secrets Manager")
 
 
+def file_store_paths(settings: StoreSettings, home: Path) -> tuple[Path, Path | None]:
+    """The encrypted file and its passphrase file (if any); relative paths are under home."""
+    path = Path(os.path.expanduser(settings.file_path))
+    passphrase = (
+        Path(os.path.expanduser(settings.passphrase_file)) if settings.passphrase_file else None
+    )
+    return (
+        path if path.is_absolute() else home / path,
+        passphrase if passphrase is None or passphrase.is_absolute() else home / passphrase,
+    )
+
+
 class Stores:
     """The stores a policy uses, opened on first use."""
 
@@ -308,16 +355,11 @@ class Stores:
         if kind == "keychain":
             return KeychainStore(s.keychain_service)
         if kind == "file":
-            path = Path(os.path.expanduser(s.file_path))
-            passphrase = Path(os.path.expanduser(s.passphrase_file)) if s.passphrase_file else None
+            path, passphrase = file_store_paths(s, self.home)
             return EncryptedFileStore(
-                path if path.is_absolute() else self.home / path,
+                path,
                 key_source=s.file_key,
-                passphrase_file=(
-                    passphrase
-                    if passphrase is None or passphrase.is_absolute()
-                    else self.home / passphrase
-                ),
+                passphrase_file=passphrase,
                 keychain_service=s.keychain_service,
                 scrypt_n=s.scrypt_n,
             )

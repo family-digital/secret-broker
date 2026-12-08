@@ -1,0 +1,12 @@
+#!/bin/sh
+# secret-broker in separated mode (docs/separated-mode.md): install as /opt/secret-broker/launch,
+# owned by root, mode 0755. It runs the root-owned install with a fixed environment, from /, and
+# Python in isolated mode (-I: no PYTHON* variables, no user site-packages, not the current
+# folder), so nothing the caller sets or owns reaches the broker. The broker's directory is fixed
+# here too: sudo keeps some of the caller's variables, depending on how it is set up (HOME on
+# some systems), and a broker that took its directory from the caller would read a policy the
+# caller wrote.
+cd / || exit 1
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/opt/secret-broker/home \
+	SECRET_BROKER_HOME=/opt/secret-broker/home \
+	/opt/secret-broker/venv/bin/python -I -X utf8 -m secret_broker "$@"

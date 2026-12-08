@@ -20,12 +20,46 @@ transform it in a way not listed there.
 **What it does not promise:** that the agent cannot *use* the secret. Anything the policy allows,
 the agent can do, as often as the rate limit lets it, for whatever reason it was given.
 
+## First: an agent on the broker's own account
+
+The broker keeps values from the model only while the agent cannot run code as the broker's OS
+account. In the usual setup it can: the broker runs as you, and so does the agent's harness, with
+its shell tool (Claude Code's Bash tool, for example). The agent, or a prompt injection steering
+it, can then take every value and change every rule, and the broker sees none of it.
+
+Checked on 2026-12-08 on macOS 27 with Claude Code 2.1.339 and uv 0.13.9, with throwaway values
+under a throwaway keychain service, each step run by a separate process of the same account:
+
+| What an agent with a shell on the broker's account can do | Here | How |
+|---|---|---|
+| Read every value in the `keychain` store | Yes | A new process of the broker's Python (any virtual environment on that Python is the same program) calls `keyring.get_password`. The keychain entry trusts that program, so macOS asks nothing |
+| Read every value in the `file` store | Yes | Read `secrets.enc.json` and the passphrase file and decrypt; or take the file's key from the keychain, as above |
+| Read the `aws` store's secrets | Yes | A second process finds the same AWS credentials the broker uses (`~/.aws`, the environment): checked with throwaway credentials, no AWS call |
+| Change where a secret may go | Yes | Edit `policy.toml`, or run `secret-broker policy add NAME --host attacker.example`. The harness starts a new broker each session, and it reads the new policy |
+| Replace a value, add an HTTP token for itself, rewrite the audit log | Yes | `secret-broker set`, `secret-broker token new`; `audit.log` is the account's own file (checked before the log was a hash chain; its anchor is in the same account's keychain, limit 11) |
+| Approve a policy it changed | Yes | `policy approve` asks for a person at a terminal, and a program can make one: CI's `tests/separated/approve.py` approves through a pseudo-terminal (on Linux, run as root, for the broker's account) |
+| Read the HTTP token | Yes | `claude mcp add --header` keeps it in plain text: in `~/.claude.json` (mode 0600, the account's own) or, with `--scope project`, in the project's `.mcp.json` (mode 0644) |
+| Change the broker's code | Yes | The install (`~/.local/share/secret-broker`), its link in `~/.local/bin` and uv's Pythons are the account's own files |
+| Attach a debugger to the broker | Not with `ptrace` | `ptrace` from a process without debugger rights got `EPERM`. `lldb` was not tried, so as not to open a dialog; Developer Mode was off (`DevToolsSecurity -status`). Since 2026-12-08 the broker refuses debuggers anyway (limit 3) |
+| Read the broker's core dump | No | `/cores` is writable only by root here, and the soft limit was 0. Since 2026-12-08 the broker sets both limits to 0 (limit 3) |
+
+So on the same account, the broker stops values from being disclosed by accident (pasted into a
+chat, printed in a log, echoed by a backend), not taken on purpose. Against an agent with a shell,
+the broker needs an OS account of its own, a container or another host:
+[separated mode](separated-mode.md) sets up the first on one machine, and the CI job `secret-broker
+separated mode` checks it. Short of that, sandbox the agent away from the keychain, the broker's
+directory and its command line (README, "An agent with a shell"): that makes it harder, not
+impossible. `secret-broker doctor` says which setup you have and what an agent on the account it
+runs as could do.
+
 ## Who and what is trusted
 
 | Party | Trusted with values? | Why |
 |---|---|---|
 | The person who runs `secret-broker set` and writes the policy | Yes | They enter the values and decide where each may go |
-| The machine and OS account the broker runs on, and its operator | Yes | The broker reads values there; anyone who controls that account, its keychain, its memory, its swap or its core dumps can read them too |
+| The OS account the broker runs as, root, and the machine's administrators | Yes | The broker reads values as that account; anyone who controls it, its keychain, its memory, its swap or its core dumps can read them too |
+| Any program running as the broker's account, including the agent's shell tool when the agent runs there | Yes, whether you meant it or not | It can do what the broker does: read the store, change the policy, run `secret-broker set` ("First", above). Separated mode keeps the agent out of this row |
+| The agent's own account, in separated mode | No | It reaches the broker only through MCP: it cannot read the broker's files, run anything else as its account, change its code or reach its process (checked in CI) |
 | The store (keychain, encrypted file, AWS Secrets Manager) and whoever can read it | Yes | It holds the values |
 | The backends a secret may go to | With that secret | They receive it; that is the point |
 | The model, its provider, the harness, its transcript and logs | No | The broker exists to keep values from them |
@@ -67,10 +101,20 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
    compressed stream inside another file (the streams in a PDF or PNG, a part of a multipart body,
    a file in a tar). A test documents the split-value case as a known limit.
 
-3. **The broker's host and operator see the values.** So does anyone who can read the store,
-   attach a debugger, read swap or a core dump. Python cannot wipe a string from memory: a value is
-   held for one call and then dropped, but it stays in freed memory until reused. The encrypted
-   file store keeps its derived file key in memory for the life of the process.
+3. **The broker's account, root and the machine see the values.** So does anyone who can read the
+   store, attach a debugger, or read swap or a core dump. At start, `serve` and `set` set the
+   core-dump limit to 0, soft and hard (raising a hard limit again needs privilege), and refuse
+   debuggers where the system lets a process do that. On Linux the process is made not dumpable:
+   other processes of its account can then neither `ptrace` it nor read its memory or environment
+   under `/proc`. On macOS it calls `PT_DENY_ATTACH`: a debugger that tries to attach gets
+   `SIGSEGV`. If a step the system has fails, the command does not start; a step the system lacks
+   (Windows has none of them) is skipped with a warning. None of this stops root, or on macOS a
+   process with debugger rights reading memory through `task_for_pid`. Swap is not covered: macOS
+   encrypts it (`sysctl vm.swapusage` says `(encrypted)`); on Linux, use encrypted swap or none.
+   And none of it stops a program of the same account that reads the store directly ("First",
+   above). Python cannot wipe a string from memory: a value is held for one call and then dropped,
+   but it stays in freed memory until reused. The encrypted file store keeps its derived file key
+   in memory for the life of the process.
 
 4. **Prompt injection can cause allowed calls.** Text the agent reads (including a backend's own
    answer) can tell it to make requests the policy allows: to read data and repeat it elsewhere,
@@ -165,6 +209,13 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
     For a record that holds against that account, run the broker as its own OS user and send
     each line to a log service as it is written ([hosting.md](hosting.md)).
 
+12. **An agent that can run code as the broker's account can take every value.** It reads the
+    store as the broker does, and changes the policy, the values, the log and the broker's code
+    ("First", above). Deny rules and a sandbox in the harness make that harder; only running the
+    broker as another account ([separated mode](separated-mode.md)), in a container or on another
+    host takes it away. Even then root, the machine's administrators, and an agent that runs as an
+    administrator's account and waits for its password are not kept out.
+
 ## Mitigations: what each covers and what it does not
 
 | Mitigation | Covers | Does not cover |
@@ -195,6 +246,13 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
 | HTTP transport: loopback by default, TLS required elsewhere, a token per caller checked against stored hashes in constant time before MCP, the token file read again when it changes, each caller limited to its own secrets (any other refused before a value is read or a request sent, and left out of `list_secrets`), every connection that is not HTTP (WebSocket) refused, DNS-rebinding guard on the Host header | Other people on the network, and web pages in a local browser, calling the broker; a caller using another caller's secrets, or learning that they exist; a revoked or replaced token, from its next request | A caller who has a token, within its secrets (limit 10) |
 | Encrypted file store: AES-256-GCM, each value bound to its name, key from scrypt or the keychain, file mode 0600 | A copied file without its passphrase or keychain; swapped or edited entries | Someone with the passphrase file or keychain access |
 | AWS store read at use time with the runner's own credentials, never written | Values copied to the broker's disk | Whoever can read that AWS secret |
+| At start of `serve` and `set`: core dumps off, and debuggers refused (Linux: not dumpable; macOS: `PT_DENY_ATTACH`); the command stops if a step the system has fails | A crash leaving values in a core file; another process of the same account reading the broker's memory or `/proc` entries (Linux), or attaching a debugger | Root; a process with debugger rights reading memory on macOS; a program of the same account reading the store directly (limit 12) |
+| Files and folders the broker creates are its account's alone (umask 077, on every way the command starts) | Other accounts reading the policy, the encrypted file or the audit log | The same account |
+| The keychain backend chosen at start by the broker, for the stores and the audit anchor: this system's keychain (macOS Keychain, Windows Credential Locker, Secret Service), never keyring's own choice; `keyringrc.cfg` and `KEYRING_PROPERTY_*` ignored | Code in a file in the user's configuration folder run in every broker started afterwards; another keychain file or collection | `PYTHON_KEYRING_BACKEND`, still followed (the tests' way to a keyring in a file): whoever sets the broker's environment can run code in it anyway (`PYTHONPATH`). A changed install (limit 12; Supply chain) |
+| HTTP off loopback: the accepted `Host` names are the certificate's own (names and addresses, no wildcards) unless `--allowed-host` says otherwise | DNS rebinding, without refusing every real client | A name the certificate holds that points elsewhere |
+| [Separated mode](separated-mode.md): the broker as its own account, from a root-owned install, reached by the agent's account through MCP only (checked in CI) | Limit 12 on one machine | Root and administrators; the authority the policy gives |
+| `secret-broker doctor` (`--strict` for scripts): which setup this is, and what the account it runs as could do; reads no value | Finding a setup that is weaker than you think | What it does not check: what `sudo` allows (run `sudo -l`), the keychain's ACLs, the harness's own settings |
+| Deny rules and a sandbox in the harness (README, "An agent with a shell") | An agent reading the broker's files or running its commands by mistake or on a simple injection | An agent that finds another way to run code as the account: they are not a boundary |
 
 ## Redaction
 
@@ -264,7 +322,15 @@ Not pinned:
   `PYTHON_KEYRING_BACKEND` variable, and from a `keyringrc.cfg` file in the user's configuration
   folder, which can also add a folder to Python's import path (keyring 25.7.0's `core.py`). Whoever
   can set that variable or write that file can make the broker run their code. They are the same
-  account limit 3 already trusts, but this way in does not change any installed file.
+  account limit 3 already trusts, but this way in does not change any installed file. Since
+  2026-12-08 the broker chooses its backend itself, at start, for its stores and the audit
+  log's anchor: this system's keychain (macOS Keychain, Windows Credential Locker, Secret
+  Service). It never reads `keyringrc.cfg`, and ignores the `KEYRING_PROPERTY_*` variables and the
+  keychain file `KEYCHAIN_PATH` names. It still follows `PYTHON_KEYRING_BACKEND`, the tests' way
+  to a keyring in a file: whoever can set the broker's environment can make it run their code
+  anyway (`PYTHONPATH`), and the separated-mode launcher starts it with none of the caller's
+  environment. Tests plant a backend both ways and check which runs. `secret-broker doctor`
+  says when the variable or the file is there.
 - **New versions.** A locked file cannot be swapped: its hash would differ. But a new lock takes
   what the package index serves at the time. Read each update's pull request; the 7-day wait gives
   time for a bad release to be found and withdrawn first.

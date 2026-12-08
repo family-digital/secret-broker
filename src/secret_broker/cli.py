@@ -7,6 +7,7 @@
     secret-broker policy init|show|check|add|remove|approve|path
     secret-broker token new|list|revoke       the HTTP transport's callers, one token each
     secret-broker audit show|verify           read the audit log; check its hash chain
+    secret-broker doctor [--strict]           what an agent on this OS account could do
 
 Entering a value is deliberately not an MCP tool: a value typed into a conversation has already
 reached the model, its provider and the harness's logs. `set` reads it outside the conversation.
@@ -27,14 +28,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from secret_broker import __version__, approval, callers, config
+from secret_broker import __version__, approval, callers, config, hardening
 from secret_broker import audit as audit_module
 from secret_broker import policy as policy_module
 from secret_broker.audit import Audit, AuditError
 from secret_broker.broker import MIN_VALUE_LENGTH, Broker
 from secret_broker.http_auth import TokenError
 from secret_broker.policy import PolicyError
-from secret_broker.stores import StoreError, Stores
+from secret_broker.stores import StoreError, Stores, keychain_backend
 
 MAX_VALUE_LENGTH = 64 * 1024
 
@@ -98,7 +99,43 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+def allowed_hosts(host: str, port: int, cert_file: str | None) -> list[str]:
+    """The Host header values the HTTP transport accepts when no --allowed-host is given.
+
+    On loopback, the loopback names at any port. Elsewhere, the listen address (if it is a name or
+    a specific address) and every name and address in the TLS certificate, at this port: the names
+    clients can reach the broker by with a certificate that checks. Wildcard names are skipped.
+    """
+    if is_loopback(host):
+        return ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    names: list[str] = []
+    try:
+        if not ipaddress.ip_address(host).is_unspecified:
+            names.append(str(ipaddress.ip_address(host)))
+    except ValueError:
+        names.append(host.lower())
+    if cert_file:
+        from cryptography import x509
+
+        cert = x509.load_pem_x509_certificate(Path(cert_file).read_bytes())
+        try:
+            san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        except x509.ExtensionNotFound:
+            san = None
+        if san is not None:
+            names += [n.lower() for n in san.get_values_for_type(x509.DNSName) if "*" not in n]
+            names += [str(a) for a in san.get_values_for_type(x509.IPAddress)]
+    accepted = []
+    for name in dict.fromkeys(names):
+        shown = f"[{name}]" if ":" in name else name
+        accepted.append(f"{shown}:{port}")
+        if port == 443:
+            accepted.append(shown)
+    return accepted
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
+    hardening.apply_or_exit()  # before any value can be read
     from secret_broker.server import build
 
     broker = broker_from(args)
@@ -134,9 +171,20 @@ def cmd_serve(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    allowed = args.allowed_host or (
-        ["127.0.0.1:*", "localhost:*", "[::1]:*"] if loopback else [f"{args.host}:{args.port}"]
-    )
+    try:
+        allowed = args.allowed_host or allowed_hosts(args.host, args.port, args.tls_cert)
+    except (OSError, ValueError) as err:
+        print(f"could not read the names in {args.tls_cert}: {err}", file=sys.stderr)
+        return 2
+    if not allowed:
+        print(
+            f"no host name to accept: {args.tls_cert} names none but wildcards; "
+            "give --allowed-host with the name and port clients use",
+            file=sys.stderr,
+        )
+        return 2
+    if not args.allowed_host and not loopback:
+        print(f"accepting Host: {', '.join(allowed)}", file=sys.stderr)
     app = mcp.streamable_http_app(
         streamable_http_path=args.path,
         transport_security=TransportSecuritySettings(
@@ -183,6 +231,7 @@ def read_value(name: str) -> str:
 
 
 def cmd_set(args: argparse.Namespace) -> int:
+    hardening.apply_or_exit()  # before the value is read
     # Only an approved policy says where values go: an edited one could name a store the
     # editor can read.
     home, policy, _ = _load_approved(args)
@@ -459,6 +508,18 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from secret_broker import doctor
+
+    if not hasattr(os, "geteuid"):
+        print("doctor checks Unix owners and modes, which this system does not have")
+        return 1 if args.strict else 0
+    home, _ = _paths(args)
+    report = doctor.check(home)
+    print(doctor.render(report), end="")
+    return 1 if args.strict and report.findings else 0
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="secret-broker", description=__doc__.split("\n\n")[0])
     p.add_argument("--version", action="version", version=__version__)
@@ -560,10 +621,22 @@ def parser() -> argparse.ArgumentParser:
     t.add_argument("--follow", "-f", action="store_true", help="then print new lines as they come")
     t.add_argument("--json", action="store_true", help="the lines as they are in the log")
     s.set_defaults(func=cmd_audit)
+
+    s = sub.add_parser(
+        "doctor", help="what an agent on this OS account could do to the broker (no values)"
+    )
+    s.add_argument("--strict", action="store_true", help="exit 1 if anything is found")
+    s.set_defaults(func=cmd_doctor)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)  # every file and folder the broker creates is its account's alone
+    try:
+        keychain_backend()  # chosen now, before anything (the audit anchor too) asks keyring
+    except Exception as err:  # PYTHON_KEYRING_BACKEND naming nothing loadable
+        print(f"secret-broker: no keychain backend ({type(err).__name__})", file=sys.stderr)
+        return 2
     args = parser().parse_args(argv)
     if args.command == "policy" and args.action in ("add", "remove") and not args.name:
         print(f"policy {args.action} needs a secret name", file=sys.stderr)
@@ -578,5 +651,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    os.umask(0o077)
     sys.exit(main())

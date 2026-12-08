@@ -7,11 +7,11 @@ import secrets
 from pathlib import Path
 
 import boto3
-import keyring
 import pytest
 from botocore.stub import Stubber
 from keyring.backend import KeyringBackend
 
+from secret_broker import stores
 from secret_broker.policy import SecretPolicy
 from secret_broker.stores import (
     AwsSecretsManagerStore,
@@ -42,12 +42,10 @@ class MemoryKeyring(KeyringBackend):
 
 
 @pytest.fixture
-def memory_keyring():  # type: ignore[no-untyped-def]
-    previous = keyring.get_keyring()
+def memory_keyring(monkeypatch):  # type: ignore[no-untyped-def]
     backend = MemoryKeyring()
-    keyring.set_keyring(backend)
-    yield backend
-    keyring.set_keyring(previous)
+    monkeypatch.setattr(stores, "keychain_backend", lambda: backend)
+    return backend
 
 
 def secret(name: str, **kw) -> SecretPolicy:  # type: ignore[no-untyped-def]
