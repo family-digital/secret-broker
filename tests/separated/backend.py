@@ -98,6 +98,7 @@ class Echo(BaseHTTPRequestHandler):
 def main() -> None:
     make_pki()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2  # the floor the broker's own client sets
     context.load_cert_chain(OUT / "server.pem", OUT / "server.key")
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Echo)
     server.socket = context.wrap_socket(server.socket, server_side=True)
