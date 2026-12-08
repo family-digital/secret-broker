@@ -1,0 +1,6 @@
+#!/bin/sh
+# Refuse a commit that would put a private name, an account id, a home path, a real email
+# address or a public IP address into the repository; private names too, from the hash files
+# LEAK_TERMS names, if it is set. Enable with:
+#   git config core.hooksPath .githooks
+exec python3 "$(git rev-parse --show-toplevel)/tools/leak_check.py"

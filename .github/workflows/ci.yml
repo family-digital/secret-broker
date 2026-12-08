@@ -1,0 +1,162 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  leak-check:
+    name: leak check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The pattern rules alone: no list of private terms is published. Maintainers who keep one run the
+      # check with it on their own machines (--terms, or LEAK_TERMS). On main, every commit's message.
+      - name: Files and commit messages
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -n "$BASE" ]; then span="$BASE..$HEAD"; else span="HEAD"; fi
+          python3 tools/leak_check.py --commits "$span"
+
+  secret-broker:
+    # The names of the Linux runs are required checks: keep them as they are.
+    name: secret-broker (Python ${{ matrix.python }}${{ matrix.os == 'macos-26' && ', macOS' || '' }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        python: ["3.12", "3.14"]
+        include:
+          - os: macos-26
+            python: "3.14"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked python -c "import ssl, sys; print(sys.version, ssl.OPENSSL_VERSION)"
+      - run: uv run --locked pytest
+      # Installed as the README says, into a home of its own: from the clone's root, install.sh puts
+      # exactly uv.lock's packages, each by hash, and a wheel built by hatchling, also by hash, in a
+      # fresh environment.
+      - name: Installed as the README says, and run
+        env:
+          HOME: ${{ runner.temp }}/home
+          XDG_DATA_HOME: ""
+          XDG_BIN_HOME: ""
+          SECRET_BROKER_HOME: ${{ runner.temp }}/broker
+        run: |
+          sh install.sh
+          sb="$HOME/.local/bin/secret-broker"
+          test "$(readlink "$sb")" = "$HOME/.local/share/secret-broker/bin/secret-broker"
+          case "$("$sb" --help | head -n 1)" in "usage: secret-broker "*) ;; *) exit 1 ;; esac
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          test "$("$sb" --version)" = "$version"
+          "$sb" policy init
+          "$sb" policy add DEMO_TOKEN --host api.example.com --method GET --placement header:Authorization
+          "$sb" policy check
+          test "$("$sb" list | cut -f 1)" = DEMO_TOKEN
+          uv pip list --python "$HOME/.local/share/secret-broker"
+      - name: Installed again with the aws extra, over the first
+        env:
+          HOME: ${{ runner.temp }}/home
+          XDG_DATA_HOME: ""
+          XDG_BIN_HOME: ""
+          SECRET_BROKER_HOME: ${{ runner.temp }}/broker
+        run: |
+          sh install.sh --aws
+          "$HOME/.local/share/secret-broker/bin/python" -c "import boto3"
+          "$HOME/.local/bin/secret-broker" policy check
+      # From a copy whose uv.lock has one package's hashes changed, the install must stop on that
+      # hash and link nothing: a runtime package, the build backend, and one of its dependencies.
+      - name: A changed hash in uv.lock stops the install
+        run: |
+          for pkg in idna hatchling pathspec; do
+            copy="$RUNNER_TEMP/changed-$pkg"
+            mkdir -p "$copy"
+            cp -R pyproject.toml README.md LICENSE install.sh src "$copy/"
+            sed "/^name = \"$pkg\"\$/,/^\[\[package\]\]\$/ s/sha256:[0-9a-f]\{8\}/sha256:00000000/g" \
+              uv.lock > "$copy/uv.lock"
+            if cmp -s uv.lock "$copy/uv.lock"; then echo "no hash of $pkg changed"; exit 1; fi
+            if sh "$copy/install.sh" --venv "$copy/venv" --bin "$copy/bin" > "$copy/out" 2>&1; then
+              cat "$copy/out"; echo "installed with a changed hash of $pkg"; exit 1
+            fi
+            grep "Hash mismatch for \`$pkg==" "$copy/out"
+            test ! -e "$copy/bin/secret-broker"
+          done
+      # Both archives carry LICENSE, byte for byte, and the source archive holds only what
+      # pyproject.toml's sdist include list names: no key, no CI file, no repository tool.
+      - name: Wheel and sdist, built by hash and checked
+        run: |
+          uv export --quiet --locked --only-group build --no-emit-project --hashes \
+            --output-file "$RUNNER_TEMP/requirements-build.txt"
+          uv build --build-constraints "$RUNNER_TEMP/requirements-build.txt" --require-hashes \
+            --out-dir "$RUNNER_TEMP/dist"
+          ls -l "$RUNNER_TEMP/dist"
+          python3 tools/check_dist.py "$RUNNER_TEMP/dist"
+      # Every action in every workflow is pinned to a full commit SHA (CONTRIBUTING.md, "Dependencies").
+      - name: Actions pinned by commit SHA
+        run: |
+          if grep -nE '^[[:space:]]*(- )?uses:' .github/workflows/*.yml | grep -vE 'uses: [^ ]+@[0-9a-f]{40}( |$)'; then
+            echo "pin these by full commit SHA, with the version in a comment"; exit 1
+          fi
+
+  # docs/separated-mode.md, end to end on a throwaway runner: the broker runs as an account of its
+  # own from a root-owned install; a second account, standing for the agent's, reaches it only
+  # through MCP (a sudoers rule for exactly `serve`, and HTTP on loopback with a token) and cannot
+  # read its files, run anything else as it, change its code or reach its process. The script
+  # creates accounts and changes sudoers, so it refuses to run outside CI.
+  secret-broker-separated:
+    name: secret-broker separated mode
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Separated mode, end to end
+        run: sudo env GITHUB_ACTIONS=true bash tests/separated/run.sh . "$(command -v uv)"
+
+  # The broker's suite on Windows, where the audit log locks with msvcrt rather than flock. Not a
+  # required check. Tests that cannot run there are skipped with their reason.
+  secret-broker-windows:
+    name: secret-broker (Python 3.14, Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run --locked python -c "import ssl, sys; print(sys.version, ssl.OPENSSL_VERSION)"
+      # tests/separated is the separated-mode job's (Linux, with sudo); -rs lists each skip's reason.
+      - run: uv run --locked pytest -rs --ignore=tests/separated
