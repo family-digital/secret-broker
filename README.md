@@ -10,8 +10,8 @@ encodings a backend is likely to echo it in (base64, URL encoding, hex, JSON and
 and others listed in the [threat model](docs/threat-model.md#redaction)). Values are entered by
 a person on the command line, never through the model.
 
-**Status: 0.1.0.** Reviewed once by its maintainers (see the repository's `docs/` review record);
-not independently audited. Read the threat model's limits before you rely on it.
+**Status: 0.1.0.** Reviewed once by its maintainers (2026-12-03); not independently audited. Read
+the threat model's limits before you rely on it.
 
 ```text
 agent ──"GET https://api.acme.example/v1/items, Authorization: Bearer {{secret:ACME_TOKEN}}"──▶ broker
@@ -41,16 +41,25 @@ hidden prompt instead.
 
 ## Install and start
 
-Needs Python 3.12 or later and [uv](https://docs.astral.sh/uv/).
+Needs Python 3.12 or later and [uv](https://docs.astral.sh/uv/), on macOS or Linux.
 
 ```sh
-uv tool install ./secret-broker                # from a clone of this repository
+cd secret-broker                               # in a clone of this repository
+sh install.sh                                  # --aws for the aws store; run it again to update
 secret-broker policy init                      # writes ~/.config/secret-broker/policy.toml
 secret-broker policy add ACME_TOKEN \
     --host api.acme.example --method GET --placement header:Authorization \
     --description "Acme API, read-only token" --rate-limit 60/minute
 secret-broker set ACME_TOKEN                   # hidden prompt, asked twice; or pipe it on stdin
 ```
+
+The broker runs beside your credentials, so `install.sh` puts exactly the packages in `uv.lock`
+into an environment of its own (`~/.local/share/secret-broker`, made afresh each time), each file
+checked against its hash. It builds the broker's wheel with a build backend pinned the same way,
+and links the command into `~/.local/bin`; `--venv` and `--bin` change both. Its first lines list
+the steps, to follow by hand on Windows. Don't install the broker with `uv tool install`: it takes
+the newest versions, not the lock's, and checks no hashes (uv 0.13.9). To check an install, see
+[Supply chain](docs/threat-model.md#supply-chain) in the threat model.
 
 ### In Claude Code
 
@@ -122,7 +131,7 @@ Edit it with `secret-broker policy add|remove|check|show`, or by hand and then
 |---|---|---|
 | `keychain` (default) | The OS keychain, through `keyring` (macOS Keychain, Windows Credential Locker, Secret Service on Linux) | Simplest on a laptop |
 | `file` | `secrets.enc.json`: each value sealed with AES-256-GCM, bound to its name | The file key comes from a passphrase file through scrypt (`file_key = "passphrase-file"`), or is a random key kept in the keychain (`file_key = "keychain"`) |
-| `aws` | AWS Secrets Manager, read when a request needs it, with the credentials of whoever runs the broker | Read-only from the broker; install with `uv tool install './secret-broker[aws]'` |
+| `aws` | AWS Secrets Manager, read when a request needs it, with the credentials of whoever runs the broker | Read-only from the broker; install with `sh install.sh --aws` |
 
 A value is read from its store for one tool call and not kept afterwards (Python cannot promise to
 wipe memory; see the threat model). To check an answer, `http_request` reads every value the
@@ -147,3 +156,8 @@ uv run ruff check . && uv run ruff format --check .
 The tests prove, among other things, that no tool result, log line (at DEBUG), audit line or
 printed output contains a stored value in any encoding the redactor knows, driving every tool
 through the MCP SDK's client in process, over stdio and over HTTP.
+
+`uv.lock` is the one list of what the broker runs and is built with, each package by hash: its
+`build` group is the build backend, and asks for what `[build-system]` asks for (a test checks).
+After a change to `pyproject.toml`, run `uv lock`; `install.sh` reads the lock as it is and
+refuses one that does not match `pyproject.toml`.

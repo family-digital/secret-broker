@@ -138,7 +138,64 @@ Longer matches are replaced first, in one pass, so overlapping encodings do not 
 The tests in `tests/test_attacks.py` try each way out that the review of 2026-12-03 found, and
 each that was already closed.
 
+## Supply chain
+
+Every package the broker loads runs in its process, beside every value it reads. What is pinned,
+and how:
+
+| What | Pinned by | Checked by |
+|---|---|---|
+| The broker's packages, and boto3 for the `aws` store (the `aws` extra) | Version and SHA-256 of each file, in `uv.lock` | `install.sh`: `uv pip sync --require-hashes` refuses a file whose hash differs, and a package with no hash |
+| The build backend that builds the broker's wheel (hatchling and what it needs) | The `build` group in `uv.lock`, by hash; it asks for what `[build-system]` asks for (a test checks) | `install.sh`: `uv build --require-hashes` refuses a build package without a matching hash |
+| The lock itself | `pyproject.toml` | `install.sh` exports with `--locked`: a lock that no longer matches `pyproject.toml` is refused, never resolved again |
+| GitHub Actions in CI | Full commit SHA, with the version in a comment | A CI step fails on any `uses:` pinned another way |
+| Updates | Dependabot proposes new versions of the packages and actions weekly, no sooner than 7 days after their release; security updates at once | CI runs the tests and the install on each, before review |
+
+CI installs the broker as the README says, on Linux and macOS, and runs it. It also runs the install
+from copies whose `uv.lock` has one hash changed (a runtime package, the build backend, one of the
+backend's dependencies): each must stop on that hash and link nothing. A failed install or update
+leaves an earlier install as it was: every file is fetched and checked before the old environment
+is replaced.
+
+Not pinned:
+
+- **Python.** Whichever Python 3.12 or later uv finds or downloads (`UV_PYTHON` chooses). Its `ssl`
+  module, and the OpenSSL under it, make every TLS connection the broker makes.
+- **uv.** It does the checking; a changed uv could skip it. Install it from its documented source.
+  The steps here were checked with uv 0.13.9.
+- **The operating system's libraries:** the keychain behind the `keychain` store (macOS Keychain,
+  Windows Credential Locker, Secret Service on Linux), the system's trust store, and the C
+  libraries Python uses.
+- **The keychain backend, chosen at run time.** `keyring` picks its backend from the packages
+  installed beside it (in `install.sh`'s environment, only the locked ones), from the
+  `PYTHON_KEYRING_BACKEND` variable, and from a `keyringrc.cfg` file in the user's configuration
+  folder, which can also add a folder to Python's import path (keyring 25.7.0's `core.py`). Whoever
+  can set that variable or write that file can make the broker run their code. They are the same
+  account limit 3 already trusts, but this way in does not change any installed file.
+- **New versions.** A locked file cannot be swapped: its hash would differ. But a new lock takes
+  what the package index serves at the time. Read each update's pull request; the 7-day wait gives
+  time for a bad release to be found and withdrawn first.
+- **What you cloned.** `install.sh` trusts the `uv.lock`, `pyproject.toml` and source in front of
+  it. Install from a commit you have read, or one CI has checked.
+- **Other ways to install.** `uv tool install` and `pip install` without the lock's hashes take
+  whatever the index serves.
+
+To check an install:
+
+```sh
+secret-broker --version                                # the version in the clone's pyproject.toml
+uv pip list --python ~/.local/share/secret-broker      # each package and its version
+uv pip check --python ~/.local/share/secret-broker     # no dependency missing
+uv export --locked --no-dev --no-emit-project --no-hashes   # in the clone: what the lock holds
+```
+
+The lock also lists packages for other systems, each with a marker. Running `sh install.sh` again
+makes the environment exactly the lock's, checking every hash. None of this finds a file changed
+after install by someone with the account's access (limit 3).
+
 ## Reporting
 
-See the repository's [SECURITY.md](../../SECURITY.md). A way for a value to reach a tool result,
-log line or error message is in scope, and so is a limit above that is worse than described.
+Report a problem privately, as the repository's security policy (`SECURITY.md`) says: through
+GitHub's private vulnerability reporting (the **Security** tab, **Report a vulnerability**), never
+in a public issue. A way for a value to reach a tool result, log line or error message is in
+scope, and so is a limit above that is worse than described.

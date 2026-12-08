@@ -30,6 +30,9 @@ dev = [
     "pytest>=9.2",
     "ruff>=0.17",
 ]
+# What builds the broker's wheel: the same as [build-system] requires, here so that uv.lock pins
+# it and what it needs by hash. install.sh builds with these and nothing else (--require-hashes).
+build = ["hatchling>=1.33.0"]
 
 [build-system]
 requires = ["hatchling>=1.33.0"]
