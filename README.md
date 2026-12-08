@@ -24,6 +24,11 @@ another repository:
 [#24](https://github.com/family-digital/launchpad-tracker/pull/24) and
 [#26](https://github.com/family-digital/launchpad-tracker/pull/26).
 
+https://github.com/user-attachments/assets/4d4e5bd8-72ae-4a38-850a-a49732624a48
+
+The video above is a real run of Claude Code against the demo's broker: it writes the
+placeholder, the backend receives the token, and Claude sees it only as `[REDACTED:DEMO_TOKEN]`.
+
 **See it.** [The demo](demo/README.md) runs the real broker in a throwaway folder, with an MCP
 client in the agent's place: a local backend receives the real token, the agent gets the
 backend's echo back with the token redacted, a call the policy does not allow is refused, and the
