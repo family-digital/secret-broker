@@ -960,3 +960,15 @@ R1 to R15 are the findings of the maintainers' review of 2026-12-08, fixed in [l
 - **Why:** The source archive carries `tests/`, and `tests/test_demo.py` runs `demo/demo.py`;
   without it, the suite would fail from the archive.
 - **Reversible:** Yes.
+
+### A narrated video of the demo at the top of the README
+- **What:** The README shows an 86-second narrated video above "See it", stored as a GitHub
+  attachment rather than in the repository. It shows a real run of Claude Code (headless, with
+  only the demo's broker and no other tools) writing `{{secret:DEMO_TOKEN}}`, the backend
+  receiving the token (masked on screen), Claude seeing `[REDACTED:DEMO_TOKEN]`, a call the policy
+  does not allow refused, the audit log verified, and the limit on the broker's own account. It
+  says "source-available", never "open source".
+- **Why:** A visitor sees what the broker does in a minute and a half without reading the whole
+  README or cloning it; the demo it films is the one in `demo/`, so the two say the same thing.
+  An attachment keeps a 4.6 MB binary out of the history.
+- **Reversible:** Yes: remove the line from the README.
