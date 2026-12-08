@@ -892,3 +892,71 @@ R1 to R15 are the findings of the maintainers' review of 2026-12-08, fixed in [l
   check be bypassed. Changing code only to quiet a rule would hide the reasoning that this entry
   and the alerts keep.
 - **Reversible:** Yes: a dismissed alert can be reopened.
+
+### A demo that runs the real broker, and is a test
+- **What:** `demo/demo.py`, run from a clone with `uv run python demo/demo.py` after
+  `uv sync --locked`, shows what the broker does in six steps: the policy as a person wrote and
+  approved it, `list_secrets`, an allowed `http_request` (what the agent sent, what the backend
+  received, what the agent got back), two calls the policy refuses, `audit show` and
+  `audit verify`, and a final search for the token. It starts the real broker
+  (`secret-broker serve` over stdio, from the clone's environment) and drives it with the MCP
+  SDK's client in the agent's place, against an HTTPS echo backend on 127.0.0.1 (port 0, a
+  certificate authority made for the run) that echoes the token as it came and base64-encoded.
+  Every step is checked; the demo exits 1 when one does not behave as shown, and
+  `tests/test_demo.py` runs it in CI (skipped on Windows, which has no pseudo-terminal for the
+  approval). It closes by saying what it does not show: a boundary against an agent that can run
+  code as the broker's OS account (README, "An agent with a shell"; threat model, limit 12).
+- **Why:** A visitor should see what the broker does in a minute without reading the whole
+  README, and be able to run it with one command. A demo that drives the real broker and checks
+  itself cannot drift from what the broker does.
+- **Reversible:** Yes.
+
+### The demo touches nothing outside its temporary folder
+- **What:** Everything is in a folder from Python's `tempfile`, removed at the end (also after a
+  failed step or Ctrl-C) unless `--keep` is given. The broker's folder is in it; the store is the
+  encrypted file with a passphrase file generated for the run, which also holds the policy's
+  approval; the audit log runs with `--audit-anchor none`; and every broker process gets
+  `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring` (keyring's backend that refuses every
+  call) and `HOME` and the `XDG_` folders inside the temporary folder. The token is generated for
+  the run and piped to `secret-broker set`. The refused call to another host is refused before
+  its name is resolved, so nothing leaves loopback.
+- **Why:** Anyone can run it without a keychain prompt, without touching their own broker, and
+  without leaving anything behind. With the fail backend, a code path that reached for a keychain
+  would make the demo fail rather than write to one. Checked on macOS: no keychain item under the
+  services the broker uses before or after a run; nothing written under a `HOME` pointed at an
+  empty folder; the temporary folder gone.
+- **Reversible:** Yes.
+
+### What the demo shows of the token, and its transcript
+- **What:** The narration shows what the backend received as the token's first 4 characters, then
+  `…`, and its length; never more. It withholds any line that holds the token in a form the
+  redactor knows. `--transcript FILE` writes a JSON record of each step (format
+  `secret-broker-demo-transcript`, version 1, described in `demo/README.md`): the real outputs
+  and tool results, with the temporary folder written `$DEMO` and the token masked as on screen;
+  the demo searches it for the token before writing and writes nothing if it finds one.
+  `--pause SECONDS` waits before each step, so the demo can be filmed live. There is no recording
+  in the repository: a narrated video is made from the transcript elsewhere.
+- **Why:** Four characters of a 40-character random token made for one run show that a real,
+  run-specific value arrived, and say nothing usable. A transcript lets a video show exactly what
+  happened without retyping it, and without the token. An image of the output in the repository
+  would go stale with every change to the output.
+- **Reversible:** Yes.
+
+### `--keep` points Claude Code at the demo's broker
+- **What:** With `--keep`, the demo keeps its folder and its backend running until Ctrl-C, writes
+  `$DEMO/mcp.json`, an MCP configuration that starts the demo's broker with the environment
+  above, prints it, and prints `claude --strict-mcp-config --mcp-config $DEMO/mcp.json`. It says
+  that the session's agent, with a shell on the same account, could read the passphrase file and
+  decrypt the store. Flags checked against `claude --help` of Claude Code 2.1.339, and the file's
+  shape against https://code.claude.com/docs/en/mcp, on 2026-12-08; the configuration was started
+  with the MCP SDK's client and both tools called, not run in a Claude Code session.
+- **Why:** A person can watch a real agent use a placeholder against a broker that holds nothing
+  of theirs, without changing their own Claude Code configuration.
+- **Reversible:** Yes.
+
+### The source archive carries the demo
+- **What:** `/demo` is on `pyproject.toml`'s sdist include list. The wheel is unchanged: it holds
+  the package and its `.dist-info` only, as `tools/check_dist.py` checks.
+- **Why:** The source archive carries `tests/`, and `tests/test_demo.py` runs `demo/demo.py`;
+  without it, the suite would fail from the archive.
+- **Reversible:** Yes.

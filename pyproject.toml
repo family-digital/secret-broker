@@ -50,6 +50,7 @@ packages = ["src/secret_broker"]
 include = [
     "/src",
     "/tests",
+    "/demo",
     "/docs",
     "/examples",
     "/install.sh",
