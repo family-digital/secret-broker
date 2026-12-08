@@ -3,6 +3,14 @@
 What the broker protects, from whom, and where it stops. Read this before giving an agent a
 secret through it.
 
+A finding number such as R5 names one of the findings, R1 to R15, of the maintainers' review of
+2026-12-08, fixed in
+[launchpad-tracker#20](https://github.com/family-digital/launchpad-tracker/pull/20),
+[#22](https://github.com/family-digital/launchpad-tracker/pull/22),
+[#24](https://github.com/family-digital/launchpad-tracker/pull/24) and
+[#26](https://github.com/family-digital/launchpad-tracker/pull/26), from when the broker lived in
+that repository.
+
 ## What it is for
 
 An agent needs to call a backend that requires a credential. Without the broker, the credential

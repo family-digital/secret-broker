@@ -36,15 +36,15 @@ Body = Annotated[
 ]
 
 INSTRUCTIONS = """\
-This server calls HTTPS backends for you with secrets you never see. Call list_secrets to learn
-which secrets exist and where each may be sent. To use one, write the placeholder
-{{secret:NAME}} where the value belongs (a header value, a query value, the path or the body, as
-the secret's placements allow) and call http_request; the server substitutes the value, sends the
-request, and returns the answer with every copy of the value replaced by [REDACTED:NAME].
-You cannot read a value, and you should not try: requests to hosts, paths or places the policy
-does not allow are refused. Some secrets ask the person to confirm a call first (their `confirm`
-setting); if the person declines, do not repeat the call unless they ask you to. Values are set by
-a person outside this conversation.
+This server calls HTTPS backends for you with secrets kept out of this conversation. Call
+list_secrets to learn which secrets exist and where each may be sent. To use one, write the
+placeholder {{secret:NAME}} where the value belongs (a header value, a query value, the path or
+the body, as the secret's placements allow) and call http_request; the server substitutes the
+value, sends the request, and returns the answer with every copy of the value replaced by
+[REDACTED:NAME]. No tool returns a value, and you should not try to read one any other way.
+Requests to hosts, paths or places the policy does not allow are refused. Some secrets ask the
+person to confirm a call first (their `confirm` setting); if the person declines, do not repeat
+the call unless they ask you to. Values are set by a person outside this conversation.
 """
 
 

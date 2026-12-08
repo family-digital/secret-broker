@@ -2,7 +2,9 @@
 
 Each entry: what was decided, why, and whether it can be reversed. Newest last.
 
-Entries up to 2026-12-08 come from the decision log of `family-digital/launchpad-tracker`, where the broker lived in `secret-broker/`: the broker's own verbatim (their paths are that repository's), the shared ones on tooling, the licence, the leak check and Dependabot reworded for this one.
+The entries before "secret-broker is a repository of its own" (2026-12-08) come from the decision log of `family-digital/launchpad-tracker`, where the broker lived in `secret-broker/`: the broker's own verbatim (their paths are that repository's), the shared ones on tooling, the licence, the leak check and Dependabot reworded for this one. "This repository" in them means the tracker's.
+
+R1 to R15 are the findings of the maintainers' review of 2026-12-08, fixed in [launchpad-tracker#20](https://github.com/family-digital/launchpad-tracker/pull/20), [#22](https://github.com/family-digital/launchpad-tracker/pull/22), [#24](https://github.com/family-digital/launchpad-tracker/pull/24) and [#26](https://github.com/family-digital/launchpad-tracker/pull/26).
 
 ## 2026-12-03
 
@@ -200,6 +202,7 @@ Entries up to 2026-12-08 come from the decision log of `family-digital/launchpad
   requires, and the macOS run is not a required check.
 - **Why:** CONTRIBUTING.md asks for SHA pins; a check keeps them. Most people run the broker on a
   laptop, often a Mac.
+- **Reversible:** Yes.
 
 ### secret-broker: the audit log is a hash chain, its end anchored in the keychain
 - **What:** Each audit line carries `seq` and `prev`, the SHA-256 of the line before it (of
@@ -383,8 +386,8 @@ Entries up to 2026-12-08 come from the decision log of `family-digital/launchpad
   level (`*.co.uk`, `*.com.au`, `*.gov.uk`), or at or under a short list of shared hosting domains
   (`github.io`, `amazonaws.com`, `pages.dev`, `vercel.app`, `herokuapp.com` and others).
 - **Why:** The full Public Suffix List would add a runtime dependency or a vendored file that
-  changes monthly; the brief said take the smaller rule. Limit 8 says a shared domain not on the
-  list is still accepted.
+  changes monthly; the short rule covers the cases that matter. Limit 8 says a shared domain not on
+  the list is still accepted.
 - **Reversible:** Yes.
 
 ### secret-broker: policy names end at `\Z`, and `dump` writes only what reads back
@@ -494,9 +497,8 @@ Entries up to 2026-12-08 come from the decision log of `family-digital/launchpad
 
 ### secret-broker has no user interface of its own
 - **What:** No web or desktop UI. The moments a person acts are: values entered with
-  `secret-broker set` (hidden prompt); approvals shown by the MCP client through elicitation (your
-  `confirm`); what happened, with `secret-broker audit show` (sb-audit's PR) and
-  `secret-broker doctor` (sb-account's PR).
+  `secret-broker set` (hidden prompt); approvals shown by the MCP client through elicitation (a
+  secret's `confirm`); what happened, with `secret-broker audit show` and `secret-broker doctor`.
 - **Why:** A local page that can set values or change the policy is new attack surface, reachable
   from web pages in the person's browser and from the agent's own account. The client's dialog is
   where the person already is, and the model can't answer it.
@@ -677,26 +679,29 @@ Entries up to 2026-12-08 come from the decision log of `family-digital/launchpad
 - **What:** The broker moved from the folder `secret-broker/` of
   `family-digital/launchpad-tracker` to this repository, with its history: `git subtree split`
   made 7 commits with the folder's files at the root, the last one's tree the same as the
-  folder's at 21b4c25. Brought along and adapted to the root: `LICENSE`, word for word (its
-  `Software:` line still names the tracker's project; the licence is the owner's to change); the
-  broker's part of `SECURITY.md`, with `main` as the supported version and the licensor's security
-  mailbox as the way to report, plus GitHub's private reporting once this repository is public;
-  `CONTRIBUTING.md` and `AGENTS.md` without the Tracker's and the templates' parts; the leak
-  check, its tests and its pre-commit hook; the broker's CI jobs, under the names they had there;
-  Dependabot for `uv` and GitHub Actions; `.gitignore`; and this log's entries. The tracker
-  repository's copy is frozen at 21b4c25 until this one is public; after that, the tracker points
-  here and drops its copy. The version stays 0.1.0: nothing has been released.
+  folder's at 21b4c25. Brought along and adapted to the root: `LICENSE`, word for word, so both
+  repositories have one licence (its `Software:` line still named the tracker's project, until
+  "The licence names secret-broker", below); the broker's part of `SECURITY.md`, with `main` as the
+  supported version and the licensor's security mailbox as the way to report, and GitHub's private
+  reporting, named first since the repository went public ("SECURITY.md names GitHub's private
+  reporting first", below); `CONTRIBUTING.md` and `AGENTS.md` without the Tracker's and the
+  templates' parts; the leak check, its tests and its pre-commit hook; the broker's CI jobs, under
+  the names they had there; Dependabot for `uv` and GitHub Actions; `.gitignore`; and this log's
+  entries. The tracker repository's copy stayed frozen at 21b4c25 until this one was public; the
+  tracker now points here and has dropped its copy (`family-digital/launchpad-tracker#29`). The
+  version stays 0.1.0: nothing has been released.
 - **Why:** As planned in "secret-broker moves to a repository of its own once this hardening
-  lands" (above): one copy to change, its own reports, checks and releases, and nobody loses
-  access while this repository is private.
-- **Reversible:** Yes, until the tracker repository drops its copy.
+  lands" (above): one copy to change, its own reports, checks and releases, and nobody lost
+  access while this repository was private. It is public since 2026-12-08.
+- **Reversible:** Yes, though the tracker repository has dropped its copy: moving back means
+  bringing the files back into it.
 
 ### The leak check allows this repository's address on GitHub, and the tracker's
 - **What:** `tools/leak_check.py` allows `family-digital/secret-broker` and
   `family-digital/launchpad-tracker` the way it allows the licensor's name, even where a word of
   them is on a private list, but only as the whole name: not with a `-` or `_` and more right
-  before or after, so the owner's other repositories stay forbidden. A test checks every file of
-  the repository against a list that holds the licensor's short name.
+  before or after, so the organization's other repositories stay forbidden. A test checks every
+  file of the repository against a list that holds the licensor's short name.
 - **Why:** `pyproject.toml`'s addresses, the README's `git clone`, its status line and this log
   name this repository and the tracker's pull requests. The tracker's own test assumes a
   maintainer's list may hold the licensor's short name, which would otherwise fail on them.
@@ -735,9 +740,9 @@ Entries up to 2026-12-08 come from the decision log of `family-digital/launchpad
   Licensor as author), and so does the README's "Licence". A test checks the `Software:`,
   `License:` and `Licensor:` lines against the package's name and author, and the package's
   licence fields; it failed on the old line.
-- **Why:** The owner asked on 2026-12-08 for the tracker's licence. The `Software:` line says
-  which software the condition covers; copied verbatim, it named the tracker ("secret-broker is a
-  repository of its own", above, left it for the owner).
+- **Why:** One licence for both repositories, and the `Software:` line must name the software it
+  covers: copied verbatim, it named the tracker's project ("secret-broker is a repository of its
+  own", above).
 - **Reversible:** For later versions, yes; copies already taken keep the terms they were taken
   under.
 
@@ -753,10 +758,9 @@ Entries up to 2026-12-08 come from the decision log of `family-digital/launchpad
 
   The history is published as it is: the authors of its first commits are already public in
   `family-digital/launchpad-tracker`.
-- **Why:** The owner asked on 2026-12-08 to give it the tracker's licence, publish it ("open
-  source it"; under that licence it is source-available, as the README says), test it, take it out
-  of the tracker, and then make it public. Matching the tracker's settings means one policy for
-  both public repositories.
+- **Why:** The broker is a product of its own, with its own users and security reports; matching
+  the tracker's settings keeps one policy for both public repositories. Under its licence it is
+  source-available, not open source, as the README says.
 - **Reversible:** The visibility can be set back to private, but what was published meanwhile
   (clones, forks, caches) cannot be recalled.
 
@@ -783,3 +787,53 @@ Entries up to 2026-12-08 come from the decision log of `family-digital/launchpad
   object back into JSON (other spacing, other number forms) was no fix. An empty body and no body
   differ on the wire (`Content-Length: 0` or none), so null keeps meaning no body.
 - **Reversible:** Yes.
+
+### The headline promises what holds, and points to the limits
+- **What:** The README's first lines, the package description, the module docstring,
+  `CONTRIBUTING.md` and the instructions the server gives the agent no longer say the model "never
+  sees" a value or that it never reaches the harness or its logs. They say the secret does not
+  pass through the conversation (the agent writes a placeholder; the broker fills it in, sends the
+  request and redacts the answer), and the README says at once that on the agent's own OS account
+  this stops accidental disclosure, not an agent that sets out to take a value, linking to "An
+  agent with a shell". The README's "The tests prove" became "The tests check".
+- **Why:** The threat model (limit 12, and "First: an agent on the broker's own account") says an
+  agent with a shell on the broker's account can take every value, and limits 2 and 7 allow
+  transformed echoes and a yes or no to a guess per call. A first line stronger than the threat
+  model is a promise the project does not keep.
+- **Reversible:** Yes, as wording.
+
+### The status names every pull request that fixed a review finding
+- **What:** The README's status says the broker was reviewed by its maintainers on 2026-12-03 and
+  2026-12-08 and not independently audited, that each finding is fixed or what is left of it is a
+  stated limit (limit 7), and links the four pull requests of `family-digital/launchpad-tracker`
+  that fixed the second review's findings: #20, #22, #24 and #26. This log's introduction, the
+  threat model and `tests/test_review_findings.py` say once what R1 to R15 are.
+- **Why:** "That review's findings are fixed" was not true of R5, which limit 7 describes, and
+  #24 and #26 alone do not cover R1, R2, R9, R10 and R15, fixed in #20 and #22. The finding
+  numbers were used without saying whose they were.
+- **Reversible:** Yes.
+
+### Public text gives reasons, not who asked or how the work was split
+- **What:** Entries in this log say why, not who asked for a change, and no longer name working
+  branches or pull requests by nickname. Entries written before the repository was public now say
+  that it is ("secret-broker is a repository of its own"), and the introduction says that "this
+  repository", in the entries copied from the tracker, means the tracker's.
+- **Why:** The repository is public. A reason lets a reader judge whether a decision still holds;
+  who asked for it does not, and the repository's rules keep people out of its text.
+- **Reversible:** Yes, as wording.
+
+### CI's leak check reads the maintainers' private terms from an Actions secret
+- **What:** The `leak check` job reads the Actions secret `LEAK_TERMS_HASHES`, a hash file as
+  `python3 tools/leak_check.py hash TERMS_FILE` prints it (a `salt <hex>` line, then one SHA-256
+  hex digest per line). When it is set, the job writes it to a file in the runner's temporary
+  folder (mode 0600, removed when the step ends), outside the checkout, and runs the check with
+  `--terms` on that file; the value is never printed. When it is empty, as on a pull request from
+  a fork or from Dependabot, which get no Actions secrets, the job says so and runs the pattern
+  rules alone, as before. Permissions stay read-only and the checkout keeps no credentials.
+- **Why:** "The leak check comes with no term list" (2026-12-04) kept the private terms on
+  maintainers' own machines and named an Actions secret as the way to use them in CI without
+  publishing them. A name that slips into a pull request is then caught before it merges.
+- **Limits:** A finding prints the matched text, which is already in the pull request, so the log
+  tells a reader that this word is on the list. Pull requests from forks and Dependabot's are
+  checked without the list; `main` is checked with it after they merge.
+- **Reversible:** Yes: delete the secret and the job runs the pattern rules alone.
