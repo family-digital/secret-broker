@@ -333,6 +333,7 @@ class QuietServer(ThreadingHTTPServer):
 @pytest.fixture(scope="session")
 def backend(pki: Pki) -> Iterator[Backend]:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2  # the floor the broker's own client sets
     context.load_cert_chain(pki.cert_file, pki.key_file)
     server = QuietServer(("127.0.0.1", 0), Handler)
     server.socket = context.wrap_socket(server.socket, server_side=True)

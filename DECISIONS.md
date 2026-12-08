@@ -849,3 +849,46 @@ R1 to R15 are the findings of the maintainers' review of 2026-12-08, fixed in [l
   guesses the usual install command should learn that from the README first, and a tool meant to
   hold credentials should not share its install name with another.
 - **Reversible:** Yes.
+
+### The test servers state their TLS floor
+- **What:** The two local HTTPS servers the tests run, the backend in `tests/conftest.py` and the
+  separated-mode job's `tests/separated/backend.py`, set `minimum_version = TLSv1_2`, the floor
+  that `net.tls_context` sets for the broker's own connections. Code scanning had flagged both
+  (`py/insecure-protocol`, alerts 7 and 8) as allowing TLS 1.0 and 1.1.
+- **Why:** Python has made TLS 1.2 the default minimum of every `SSLContext` since 3.10 (verified
+  2026-12-08, https://docs.python.org/3/whatsnew/3.10.html, bpo-43998), and the broker needs
+  3.12, so neither server ever accepted TLS 1.0 or 1.1 and no test could fail before the change.
+  Stating the floor makes each server say what it does whatever the Python or OpenSSL defaults
+  are, as the broker's own client does. Every test that calls the backend, and `tls_info`'s TLS
+  1.3 handshake, still runs against the first server; the separated-mode job runs the second.
+- **Reversible:** Yes.
+
+### Code scanning: six alerts dismissed, each with its reason
+- **What:** CodeQL code scanning, turned on 2026-12-08, opened eight alerts on `main`. Alerts 7
+  and 8 are fixed (above). The other six are dismissed, with the reason in each alert:
+  - **1 and 2**, `py/clear-text-logging-sensitive-data`, `src/secret_broker/cli.py`
+    (`token list`, and `token new`'s note): false positive. They print secret names: the secrets
+    a token may use, and names given to `--secrets` that the policy does not have yet. The rule
+    takes the word "secrets" for values. No value or token reaches either line; `token new`
+    prints its new token once, on purpose, to standard output, as the README says.
+  - **6**, `py/weak-sensitive-data-hashing`, `src/secret_broker/audit.py` (`digest`): false
+    positive. This SHA-256 links the audit log's hash chain over audit lines, which never hold a
+    value, and names the anchor's keychain entry from the log's path. The rule traced the anchor
+    read back from the keychain (a seq and a line hash) as a password. A chain needs a fast,
+    deterministic hash; a salted, slow password hash would protect nothing here and would make
+    `audit verify` slow.
+  - **5**, `py/weak-sensitive-data-hashing`, `tests/separated/backend.py`: used in tests. The
+    separated-mode job's backend writes the SHA-256 of the key it receives, so the job can check
+    the key arrived without writing it to disk. The key is 24 random bytes made for each run, not
+    a password a person chose, so it cannot be guessed back from its hash.
+  - **3**, `py/http-response-splitting`, `tests/conftest.py`: used in tests. The local test
+    backend copies the secret, the request body or a redirect target into response headers on
+    purpose, so the tests can check that the broker redacts response headers and checks every
+    redirect. It answers only the test suite, on 127.0.0.1.
+  - **4**, `py/incomplete-url-substring-sanitization`, `tests/test_policy_cli.py`: false
+    positive. It is a test's check that the approval screen names a host just added to the
+    policy; no URL is checked or allowed there.
+- **Why:** Each alert was followed along its data flow. None of the six lets a value leak or a
+  check be bypassed. Changing code only to quiet a rule would hide the reasoning that this entry
+  and the alerts keep.
+- **Reversible:** Yes: a dismissed alert can be reopened.
