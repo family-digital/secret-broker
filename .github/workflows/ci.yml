@@ -22,15 +22,30 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # The pattern rules alone: no list of private terms is published. Maintainers who keep one run the
-      # check with it on their own machines (--terms, or LEAK_TERMS). On main, every commit's message.
+      # No list of private terms is published. The maintainers' hash file (made with
+      # `python3 tools/leak_check.py hash TERMS_FILE`) is the secret LEAK_TERMS_HASHES: when it is
+      # set, the check reads it from a file outside the checkout, never printed. A workflow run with
+      # no secrets (a pull request from a fork, or one Dependabot opens: verified 2026-12-08,
+      # https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions)
+      # gets an empty value and runs the pattern rules alone, and says so. On main, every commit's
+      # message.
       - name: Files and commit messages
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          LEAK_TERMS_HASHES: ${{ secrets.LEAK_TERMS_HASHES }}
         run: |
           if [ -n "$BASE" ]; then span="$BASE..$HEAD"; else span="HEAD"; fi
-          python3 tools/leak_check.py --commits "$span"
+          if [ -n "$LEAK_TERMS_HASHES" ]; then
+            terms="$RUNNER_TEMP/leak-terms-hashes"
+            trap 'rm -f "$terms"' EXIT
+            (umask 077 && printf '%s\n' "$LEAK_TERMS_HASHES" > "$terms")
+            unset LEAK_TERMS_HASHES
+            python3 tools/leak_check.py --terms "$terms" --commits "$span"
+          else
+            echo "LEAK_TERMS_HASHES is not set for this run: the pattern rules alone, no private terms"
+            python3 tools/leak_check.py --commits "$span"
+          fi
 
   secret-broker:
     # The names of the Linux runs are required checks: keep them as they are.

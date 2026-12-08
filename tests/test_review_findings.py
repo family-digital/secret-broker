@@ -1,7 +1,9 @@
-"""Findings of the review of 2026-12-08 on redaction, redirects, rate limits, signing keys,
-addresses and the TLS probe.
+"""Findings of the maintainers' review of 2026-12-08 on redaction, redirects, rate limits, signing
+keys, addresses and the TLS probe.
 
-Each test failed before its fix; its docstring names the finding (R3, R4, ...) as the review did.
+R1 to R15 are that review's findings, fixed in family-digital/launchpad-tracker#20, #22, #24 and
+#26, from when the broker lived in that repository; this module holds the tests for those fixed in
+#24 and #26. Each test failed before its fix, and its docstring names the finding (R3, R4, ...).
 See docs/threat-model.md for the limits that remain.
 """
 

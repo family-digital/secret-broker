@@ -1,7 +1,10 @@
 # secret-broker
 
-An MCP server that lets an AI agent call a backend that needs a secret, without the secret ever
-reaching the model, the agent harness, its logs or the tool results.
+An MCP server that lets an AI agent call a backend that needs a secret without the secret passing
+through the conversation: the agent writes a placeholder, and the broker fills it in, sends the
+request and redacts the value from the answer. On the agent's own OS account it stops accidental
+disclosure, not an agent that sets out to take a value; see
+[An agent with a shell](#an-agent-with-a-shell).
 
 The agent writes a placeholder, `{{secret:NAME}}`, where the value belongs. The broker checks the
 request against a policy you wrote, puts the value in, sends the request itself, and returns the
@@ -12,11 +15,14 @@ secret it may not use as `[REDACTED]`, without its name. Values are entered by a
 command line, never through the model.
 
 **Status: 0.1.0, not released; `main` is the supported version.** Reviewed by its maintainers on
-2026-12-03, and again on 2026-12-08; that review's findings are fixed
-([family-digital/launchpad-tracker#24](https://github.com/family-digital/launchpad-tracker/pull/24)
-and [family-digital/launchpad-tracker#26](https://github.com/family-digital/launchpad-tracker/pull/26),
-from when the broker lived in that repository). Not independently audited. Read the threat
-model's limits before you rely on it.
+2026-12-03 and 2026-12-08; not independently audited. Each finding is fixed, or what is left of
+it is stated among the [threat model's limits](docs/threat-model.md#limits-honestly) (redaction as
+a yes-or-no test of a guess: limit 7). The second review's fixes, made while the broker lived in
+another repository:
+[launchpad-tracker#20](https://github.com/family-digital/launchpad-tracker/pull/20),
+[#22](https://github.com/family-digital/launchpad-tracker/pull/22),
+[#24](https://github.com/family-digital/launchpad-tracker/pull/24) and
+[#26](https://github.com/family-digital/launchpad-tracker/pull/26).
 
 ```text
 agent ──"GET https://api.acme.example/v1/items, Authorization: Bearer {{secret:ACME_TOKEN}}"──▶ broker
@@ -386,7 +392,7 @@ uv run ruff check . && uv run ruff format --check .
 python3 tools/leak_check.py
 ```
 
-The tests prove, among other things, that no tool result, log line (at DEBUG), audit line or
+The tests check, among other things, that no tool result, log line (at DEBUG), audit line or
 printed output contains a stored value in any encoding the redactor knows, driving every tool
 through the MCP SDK's client in process, over stdio and over HTTP.
 

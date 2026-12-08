@@ -1,9 +1,9 @@
 # Contributing
 
 Thank you for helping. This repository holds `secret-broker`, an MCP server that lets an AI agent
-call a backend that needs a secret without the secret reaching the model. Contributions of every
-size are welcome: a corrected fact, a test, a fix. A security problem goes to
-[SECURITY.md](SECURITY.md)'s private route, never to a public issue.
+call a backend that needs a secret without the secret passing through the conversation.
+Contributions of every size are welcome: a corrected fact, a test, a fix. A security problem goes
+to [SECURITY.md](SECURITY.md)'s private route, never to a public issue.
 
 ## Ground rules
 
@@ -23,7 +23,9 @@ size are welcome: a corrected fact, a test, a fix. A security problem goes to
    ```
 
    It comes with no list of names. If you keep one (names that must never appear in your copy),
-   give it as a hash file kept outside the repository: `--terms HASHES` or `LEAK_TERMS`.
+   give it as a hash file kept outside the repository: `--terms HASHES` or `LEAK_TERMS`. CI runs
+   it with the maintainers' hash file from the Actions secret `LEAK_TERMS_HASHES`, and with the
+   pattern rules alone where no secret is passed, as on a pull request from a fork.
 
 3. **No real secrets anywhere, including tests.** Tests generate the values, keys and certificates
    they need, and never touch the real keychain.
