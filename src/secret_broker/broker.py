@@ -42,6 +42,7 @@ from secret_broker.policy import (
     Policy,
     SecretPolicy,
     normalise_path,
+    parse_rate,
 )
 from secret_broker.redact import EMPTY, Redactor
 from secret_broker.stores import StoreError, Stores
@@ -142,6 +143,10 @@ class Question:
     # Who asks: "stdio", or the HTTP caller's name. Part of the digest, so an answer given to
     # one caller's question never lets another caller's call through.
     caller: str = ""
+    # For the audit line written when the question is asked (not part of the digest).
+    secrets: tuple[str, ...] = ()
+    host: str | None = None
+    method: str | None = None
 
     def text(self) -> str:
         return "\n".join(
@@ -200,6 +205,12 @@ NOT_CONFIRMED = {
     "reused": (
         "confirm-reused",
         "that confirmation was already used; make the call again to be asked again",
+    ),
+    # The call was cancelled, or the client went away, while the question was open.
+    "gone": (
+        "confirm-cancelled",
+        "the call was cancelled, or the client went away, before the person answered; nothing "
+        "was sent",
     ),
 }
 
@@ -263,7 +274,8 @@ class Broker:
         self.default_caller = default_caller
         self._lock = threading.Lock()
         self._generate_lock = threading.Lock()
-        self._recent: dict[str, collections.deque[float]] = collections.defaultdict(
+        # Recent calls, by secret name, or by ("no-secret", caller) for calls that send none.
+        self._recent: dict[Any, collections.deque[float]] = collections.defaultdict(
             collections.deque
         )
         self._usage: dict[str, dict[str, Any]] = collections.defaultdict(
@@ -418,6 +430,13 @@ class Broker:
             )
         return foreign
 
+    def _redactor(self, watched: dict[str, str]) -> Redactor:
+        """The redactor for this call's answers. A secret the caller may not use is replaced by
+        [REDACTED], without its name: the caller is not told it exists (as in list_secrets, a
+        refusal or a withheld answer's note)."""
+        caller = self._caller()
+        return Redactor(watched, unnamed=[n for n in watched if not caller.may_use(n)])
+
     def _shown(self, names: set[str]) -> str:
         """The secrets named to the caller: only those it may use; a caller limited to some
         secrets is not told the others' names."""
@@ -447,15 +466,31 @@ class Broker:
                 "rate-limit", f"{secret.name} is over its rate limit ({secret.rate_limit})"
             )
 
+    def _take_no_secret_rate(self) -> None:
+        """A call that sends no secret takes one from its caller's `no_secret_rate_limit`. Its
+        answer is still checked for every stored value, so without a limit an agent could test
+        guesses at an echoing host for free, one "no" after another (threat model, limit 7)."""
+        limit = self.policy.no_secret_rate_limit
+        if not self._try(("no-secret", self._caller().name), parse_rate(limit)):
+            raise Refused(
+                "rate-limit",
+                f"calls that send no secret are over their rate limit ({limit}) for this "
+                "caller; wait before the next one (a person can change no_secret_rate_limit in "
+                "the policy)",
+            )
+
     def _try_rate(self, secret: SecretPolicy) -> bool:
         """Take one call from the secret's rate limit; False if none is left."""
-        rate = secret.rate()
+        return self._try(secret.name, secret.rate())
+
+    def _try(self, key: Any, rate: tuple[int, int] | None) -> bool:
+        """Take one call from the limit kept under `key`; False if none is left."""
         if rate is None:
             return True
         count, window = rate
         now = self.clock()
         with self._lock:
-            recent = self._recent[secret.name]
+            recent = self._recent[key]
             while recent and recent[0] <= now - window:
                 recent.popleft()
             if len(recent) >= count:
@@ -487,24 +522,46 @@ class Broker:
         for secret in self.policy.secrets.values():
             if secret.name in watched:
                 continue
+            # A secret the caller may not use is not named to it: it is "another stored value".
+            who = self._shown({secret.name})
             try:
                 value = self.stores.for_secret(secret).get(secret)
             except StoreError:
                 raise Refused(
                     "redaction",
-                    f"{secret.name} could not be read, so the answer could not be checked for it",
+                    f"{who} could not be read, so the answer could not be checked for it",
                 ) from None
             if not value:
                 continue
             if len(value) < MIN_VALUE_LENGTH:
+                whose = f"{who}'s stored value" if who == secret.name else who
                 raise Refused(
                     "short-value",
-                    f"{secret.name}'s stored value is shorter than {MIN_VALUE_LENGTH} characters, "
-                    "so answers cannot be checked for it without letting a caller test guesses; "
-                    f"replace it, or remove {secret.name} from the policy",
+                    f"{whose} is shorter than {MIN_VALUE_LENGTH} characters, so answers cannot "
+                    "be checked for it without letting a caller test guesses; a person must "
+                    "replace it, or take it out of the policy",
                 )
             watched[secret.name] = value
         return watched
+
+    def asked(self, question: Question) -> None:
+        """Put a question on record just before the person is asked it: an audit line with outcome
+        `asked` and reason `confirm-asked`. The call's own line follows when an answer comes; a
+        question no answer ever comes for (the client never calls again with it, or goes away)
+        is on record all the same. A question that cannot be put on record is not asked."""
+        call = _Call()
+        call.caller = question.caller or None
+        call.secrets = list(question.secrets)
+        call.host, call.method = question.host, question.method
+        try:
+            self._write_unwritten()
+            self.audit.record(**self._entry(call, question.tool, "asked", reason="confirm-asked"))
+        except (_AuditDown, OSError, AuditError):
+            self._keep(self._entry(call, question.tool, "refused", reason="audit-unavailable"))
+            raise BrokerError(
+                "the audit log cannot be written, so the person was not asked and nothing was "
+                "sent; the broker sends nothing until the audit log can be written"
+            ) from None
 
     def _confirmed(self, question: Question | None, answer: Answer | None) -> None:
         """Refuse a call that needed the person's confirmation and did not get it for exactly
@@ -558,6 +615,7 @@ class Broker:
                     if caller.may_use(s.name)
                 ],
                 "hosts_without_secrets": list(self.policy.allowed_hosts),
+                "no_secret_rate_limit": self.policy.no_secret_rate_limit,
             }
 
     # http_request ----------------------------------------------------------------------------
@@ -587,9 +645,11 @@ class Broker:
             addresses = net.resolve_checked(self.policy, host, port, self.resolver)
             for secret in secrets.values():
                 self._take_rate(secret)
+            if not secrets:
+                self._take_no_secret_rate()
 
             values = {n: self._load(s) for n, s in secrets.items()}
-            redactor = Redactor(self._watch(values))
+            redactor = self._redactor(self._watch(values))
             call.redactor = redactor
             content_type = next((v for k, v in headers.items() if k.lower() == "content-type"), "")
 
@@ -826,7 +886,15 @@ class Broker:
                     + shown(body)
                 )
             binding = json.dumps([method, url, headers, body], sort_keys=True)
-            question = Question("http_request", tuple(lines), binding, self._caller().name)
+            question = Question(
+                "http_request",
+                tuple(lines),
+                binding,
+                self._caller().name,
+                secrets=tuple(names),
+                host=host,
+                method=method,
+            )
         return _HttpPlan(method, host, port, path, query, headers, body, names, secrets, question)
 
     @staticmethod
@@ -1016,6 +1084,7 @@ class Broker:
                 ),
                 json.dumps([secret, algorithm, message, message_encoding]),
                 self._caller().name,
+                secrets=(secret,),
             )
         return policy, algorithm, data, question
 
@@ -1082,6 +1151,7 @@ class Broker:
                 ),
                 json.dumps([name, length, alphabet]),
                 self._caller().name,
+                secrets=(name,),
             )
         return policy, question
 
@@ -1099,10 +1169,11 @@ class Broker:
             if not self.policy.any_host_allowed(host, port):
                 raise Refused("host-not-allowed", f"{host}:{port} is not in the policy")
             addresses = net.resolve_checked(self.policy, host, port, self.resolver)
+            self._take_no_secret_rate()
             # The server's answer (certificate names, error text) is redacted like any other;
             # the host is the caller's own text and is returned as given, never run through
             # redaction, which would tell the caller whether it was a stored value.
-            redactor = Redactor(self._watch({}))
+            redactor = self._redactor(self._watch({}))
             call.redactor = redactor
             timeout = self.policy.timeout_seconds
             result: dict[str, Any] = {"host": host, "port": port, "address": addresses[0]}

@@ -20,7 +20,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
 from secret_broker import callers, config
-from secret_broker.broker import BrokerError
+from secret_broker.broker import Broker, BrokerError
 from secret_broker.http_auth import (
     BearerAuth,
     TokenError,
@@ -29,6 +29,9 @@ from secret_broker.http_auth import (
     new_token,
     revoke,
 )
+from secret_broker.redact import forms
+from secret_broker.stores import StoreError
+from tests.conftest import POSIX_MODES
 from tests.test_mcp_server import cli, serving, write_home
 
 LIMITED = callers.Caller("ci", frozenset({"API_TOKEN"}))
@@ -111,7 +114,7 @@ def test_the_token_file_keeps_hashes_only(tmp_path) -> None:
     token = new_token(path, "ci", ["QUERY_KEY", "API_TOKEN", "API_TOKEN"])
     text = path.read_text()
     assert token not in text
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert not POSIX_MODES or stat.S_IMODE(path.stat().st_mode) == 0o600
     entry = json.loads(text)["tokens"]["ci"]
     assert entry["sha256"] == hashlib.sha256(token.encode()).hexdigest()
     assert entry["secrets"] == ["API_TOKEN", "QUERY_KEY"]
@@ -286,6 +289,79 @@ async def test_two_http_callers_get_their_own_secrets_and_names(
 
     listed = cli(tmp_path, "token", "list").stdout
     assert "never" not in listed  # both were used, after their tokens were made
+
+
+async def call_as(url: str, token: str, name: str, arguments: dict) -> str:  # type: ignore[type-arg]
+    """One tool call over HTTP with the caller's token: the whole result as the caller sees it."""
+    async with (
+        httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+        Client(streamable_http_client(url, http_client=http)) as client,
+    ):
+        result = await client.call_tool(name, arguments)
+    return json.dumps(
+        [result.is_error, result.structured_content, [c.model_dump() for c in result.content]]
+    )
+
+
+@pytest.mark.anyio
+async def test_a_caller_is_never_told_the_name_of_a_secret_it_may_not_use(
+    setup, values, tmp_path, monkeypatch
+) -> None:
+    """Was a gap: list_secrets and refusals hide another caller's secrets, but an answer that
+    held one's value marked it [REDACTED:QUERY_KEY], and a stored value that could not be read,
+    or was too short, was refused by name. A caller limited to other secrets now sees [REDACTED]
+    and "another stored value"; a caller that may use the secret still sees its name."""
+    tokens = tmp_path / config.TOKENS_FILE
+    ci, laptop = new_token(tokens, "ci", ["API_TOKEN"]), new_token(tokens, "laptop", None)
+    hidden = values["QUERY_KEY"]
+    # No secret sent; the answer echoes QUERY_KEY's value in many forms (the caller knows it,
+    # or guesses it).
+    echo = {
+        "method": "GET",
+        "url": setup.backend.url("/echo-encodings", host="other.example.test"),
+        "headers": {"X-Api-Key": hidden},
+    }
+    send = {
+        "method": "GET",
+        "url": setup.backend.url("/echo"),
+        "headers": {"X-Api-Key": "{{secret:API_TOKEN}}"},
+    }
+    seen: dict[str, list[str]] = {"ci": [], "laptop": []}
+
+    async def both(arguments: dict) -> None:  # type: ignore[type-arg]
+        for name, token in (("ci", ci), ("laptop", laptop)):
+            seen[name].append(await call_as(url, token, "http_request", arguments))
+
+    with serving(setup.broker, tokens) as url:
+        # The markers themselves, with the answer's withholding switched off (defence in depth:
+        # an answer that holds an unsent value is withheld whole before any marker shows).
+        with monkeypatch.context() as patch:
+            patch.setattr(Broker, "_withhold", lambda self, call, redactor: set())
+            await both(echo)
+        await both(echo)  # withheld, as it is
+        setup.store.values["QUERY_KEY"] = "short"  # a value too short to watch for
+        await both(send)
+
+        def unreadable(secret):  # type: ignore[no-untyped-def]
+            if secret.name == "QUERY_KEY":
+                raise StoreError("the test's store could not be read")
+            return setup.store.values.get(secret.name)
+
+        monkeypatch.setattr(setup.store, "get", unreadable)
+        await both(send)
+
+    marked, withheld, short, unread = seen["ci"]
+    assert "[REDACTED]" in marked and json.loads(marked)[1]["headers"]["x-request-id"]
+    assert "another stored value" in withheld
+    assert "another stored value is shorter than 8" in short
+    assert "another stored value could not be read" in unread
+    for text in seen["ci"]:
+        assert "QUERY_KEY" not in text
+        assert all(form not in text.encode() for form in forms(hidden) if len(form) > 4)
+    marked, withheld, short, unread = seen["laptop"]
+    assert "[REDACTED:QUERY_KEY]" in marked and "[REDACTED]" not in marked
+    assert "QUERY_KEY" in withheld and "QUERY_KEY's stored value is shorter" in short
+    assert "QUERY_KEY could not be read" in unread
 
 
 def test_a_revoked_token_gets_401_at_its_next_request(setup, tmp_path) -> None:

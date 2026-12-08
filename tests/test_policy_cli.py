@@ -17,7 +17,13 @@ import pytest
 
 from secret_broker import policy as policy_module
 from secret_broker.policy import PolicyError, host_allowed
-from tests.test_mcp_server import broker_env, cli
+from tests.test_mcp_server import broker_env, cli, write_home
+
+# A person at a terminal is faked with a pseudo-terminal, which Windows does not have (the commands
+# themselves work there: they ask isatty() and getpass).
+needs_terminal = pytest.mark.skipif(
+    not hasattr(os, "openpty"), reason="needs a pseudo-terminal (os.openpty), not on Windows"
+)
 
 
 def in_terminal(
@@ -118,6 +124,8 @@ def test_host_matching(patterns, host, port, allowed) -> None:
         ({"request_headers": ["Range"]}, "never sent"),
         ({"request_headers": ["Host"]}, "sets host itself"),
         ({"secrets": {"A": {"placements": ["header:X-HTTP-Method-Override"]}}}, "cannot be placed"),
+        ({"no_secret_rate_limit": "lots"}, "no_secret_rate_limit should look like 60/minute"),
+        ({"no_secret_rate_limit": 60}, "no_secret_rate_limit should look like 60/minute"),
     ],
 )
 def test_policy_errors_name_the_problem(raw, message) -> None:
@@ -135,12 +143,14 @@ def test_a_policy_without_the_newer_keys_loads_as_before() -> None:
     assert secret.paths == () and secret.confirm == "never"
     assert secret.allows_path(("any", "path")) and not secret.confirms("http_request", "DELETE")
     assert policy.request_headers == () and policy.confirm_timeout_seconds == 120
+    assert policy.no_secret_rate_limit == "60/minute"
 
 
 def test_the_example_policy_loads() -> None:
     policy = policy_module.load(Path(__file__).resolve().parent.parent / "examples" / "policy.toml")
     assert any(s.paths for s in policy.secrets.values())
     assert any(s.confirm != "never" for s in policy.secrets.values())
+    assert policy.no_secret_rate_limit == "60/minute"
 
 
 @pytest.mark.parametrize(
@@ -195,6 +205,7 @@ def test_dump_round_trips() -> None:
     assert tomllib.loads(policy_module.dump(raw)) == raw
 
 
+@needs_terminal
 def test_cli_policy_and_set(tmp_path) -> None:
     home = tmp_path
     assert cli(home, "policy", "init").returncode == 0
@@ -252,6 +263,7 @@ def approved(home: Path) -> bool:
     return cli(home, "policy", "check").stdout.splitlines()[-1] == "approved"
 
 
+@needs_terminal
 def test_the_broker_uses_only_a_policy_a_person_approved(tmp_path) -> None:
     home = tmp_path
     path = home / "policy.toml"
@@ -290,6 +302,7 @@ def test_the_broker_uses_only_a_policy_a_person_approved(tmp_path) -> None:
     assert code == 0 and approved(home)
 
 
+@needs_terminal
 def test_the_diff_shows_what_changed(tmp_path) -> None:
     home = tmp_path
     cli(home, "policy", "init")
@@ -321,6 +334,30 @@ def test_the_diff_shows_what_changed(tmp_path) -> None:
         assert line in output, output
 
 
+def test_a_policy_approved_before_no_secret_rate_limit_stays_approved(tmp_path, backend, pki):  # type: ignore[no-untyped-def]
+    """The new global key has a built-in default, so a policy without it reads as the same data
+    and its approval holds; nothing writes the key unasked. Writing it is an edit like any
+    other: it waits for approval, and the diff shows it."""
+    home = write_home(tmp_path, backend, pki)  # approved, with no no_secret_rate_limit
+    path = home / "policy.toml"
+    assert "no_secret_rate_limit" not in path.read_text()
+    assert approved(home)
+    done = cli(home, "policy", "add", "B", "--host", "b.example.com")
+    assert done.returncode == 0
+    assert "no_secret_rate_limit" not in path.read_text()
+
+    raw = policy_module.read_raw(path)
+    raw["no_secret_rate_limit"] = "60/minute"  # the default, written out
+    path.write_text(policy_module.dump(raw))
+    output = cli(home, "policy", "approve").stdout
+    assert "+ secret B" in output and "no_secret_rate_limit" not in output
+    raw["no_secret_rate_limit"] = "10/minute"
+    path.write_text(policy_module.dump(raw))
+    assert "~ no_secret_rate_limit: 60/minute -> 10/minute" in cli(home, "policy", "approve").stdout
+    assert not approved(home)
+
+
+@needs_terminal
 def test_policy_add_in_a_terminal_approves_only_its_own_change(tmp_path) -> None:
     home = tmp_path
     path = home / "policy.toml"

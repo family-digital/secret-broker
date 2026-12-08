@@ -158,6 +158,7 @@ _POLICY_FIELDS = (
     "timeout_seconds",
     "max_redirects",
     "confirm_timeout_seconds",
+    "no_secret_rate_limit",
 )
 _STORE_FIELDS = (
     "default",

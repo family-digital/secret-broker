@@ -10,6 +10,9 @@ POLICY_FILE = "policy.toml"
 AUDIT_FILE = "audit.log"
 TOKENS_FILE = "http-tokens.json"
 TOKEN_FILE = "http-token.sha256"  # noqa: S105 (the one token of earlier versions; migrated)
+# On Windows a descriptor from os.open is in text mode unless asked otherwise, and os.write then
+# writes every "\n" as "\r\n". The broker's files are written byte for byte.
+BINARY = getattr(os, "O_BINARY", 0)
 
 
 def home() -> Path:
@@ -29,9 +32,11 @@ def ensure_home(path: Path | None = None) -> Path:
 def write_private(path: Path, data: bytes) -> None:
     """Write a file readable only by its owner, replacing it in one step."""
     tmp = path.with_name(f".{path.name}.tmp")
-    descriptor = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    descriptor = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | BINARY, 0o600)
     try:
-        os.write(descriptor, data)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(descriptor, view) :]
         os.fsync(descriptor)
     finally:
         os.close(descriptor)

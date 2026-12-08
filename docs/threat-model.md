@@ -133,9 +133,12 @@ runs as could do.
    by itself (Claude Code's `Elicitation` hooks can), and an agent that can run its own MCP client
    against the broker (with a shell on the broker's account for stdio, or with the HTTP token) can
    allow its own calls. A person who allows without reading allows the call; the question shows
-   what the agent wrote, cut at 300 characters. A question no one answers in time refuses the
-   call; with the 2026-07-28 protocol the question goes back with the call's result, so a client
-   that never calls again leaves no audit line for it.
+   what the agent wrote, cut at 300 characters. Every question goes in the audit log as it is asked
+   (`confirm-asked`), before the person sees it, and the call's own line follows the answer. A
+   question no one answers in time refuses the call (`confirm-timeout`), and so does a call
+   cancelled, or a client that goes away, while its question is open (`confirm-cancelled`). With
+   the 2026-07-28 protocol the question goes back with the call's result, and a client that never
+   calls again leaves the `confirm-asked` line with nothing after it.
 
    **Policy approval stops silent edits, not an agent with a shell.** The broker serves only a
    policy a person approved (`secret-broker policy approve`, or `policy add`/`remove` at a
@@ -168,15 +171,21 @@ runs as could do.
      refused;
    - a stored value shorter than 8 characters stops every call until it is replaced or taken out
      of the policy, since answers cannot be checked for it safely;
-   - once values are loaded, the broker's own messages never repeat the caller's text.
+   - once values are loaded, the broker's own messages never repeat the caller's text;
+   - a "no" is not free: a call that sends no secret (an `http_request` without a placeholder, a
+     `tls_info`) takes one call from its caller's `no_secret_rate_limit`, 60 a minute unless the
+     policy says otherwise, and past it is refused (`rate-limit`) before anything is sent. Each
+     HTTP caller has its own count, and so does each stdio session (a broker process of its own).
 
-   What is left: one call can carry as many guesses as fit in `max_response_bytes`, and a "no"
-   costs nothing (calls that send no secret have no rate limit), so an agent can split a list of
-   guesses in half each call and find a value that is in the list in a few dozen calls. It never
-   confirms part of a value, so this matters only for values a person could guess or that come
-   from a small set. A MAC or signature from `sign` likewise lets anyone test guesses of a weak key
-   offline. Use random values (`generate_secret`, or the backend's own generated tokens), not
-   passwords, and set a rate limit.
+   What is left: one call can still carry as many guesses as fit in `max_response_bytes`. At the
+   defaults (64 KiB, 60 calls a minute) that is about 7,000 eight-character guesses a call, some
+   400,000 a minute, and a value that is in a list of guesses is found by splitting the list in
+   half each call, in a few dozen calls. A list of a billion takes about two days, and its
+   refusals show in the audit log. An agent that can open more stdio sessions, or holds more HTTP
+   tokens, has a count for each. It never confirms part of a value, so this matters only for
+   values a person could guess or that come from a small set. A MAC or signature from `sign`
+   likewise lets anyone test guesses of a weak key offline. Use random values (`generate_secret`,
+   or the backend's own generated tokens), not passwords, and set a rate limit.
 
 8. **A wildcard host trusts every subdomain.** `*.example.com` lets a secret go to any name under
    `example.com`. Never use a wildcard on a domain where other people can get a subdomain (a
@@ -197,7 +206,11 @@ runs as could do.
     whole authority, as the one token of earlier versions did (it becomes the caller `default`
     that way). A token lives in its client's configuration, which that client's harness can read:
     whoever holds a leaked token holds its secrets' authority until `token revoke`, which takes
-    effect at its next request. Anyone who can write the broker's directory can add a token.
+    effect at its next request. Anyone who can write the broker's directory can add a token. A
+    caller is not told the names of the secrets it may not use: `list_secrets` leaves them out, a
+    refusal reads as for a secret that does not exist, a note says "another stored value", and
+    their values are redacted as `[REDACTED]`. Whether some stored value was in an answer is
+    still told (limit 7).
 
 11. **The audit log shows tampering; it does not stop it.** Each line holds the hash of the line
     before, and the latest hash is anchored in the keychain, so an edit of the log file alone
@@ -224,7 +237,7 @@ runs as could do.
 | Default-deny policy per secret: hosts, methods, placements | Sending a secret to a host, method or place you did not name; a secret in a host name, header name or query parameter name | What the agent does at an allowed host with an allowed method |
 | Per-secret `paths`, matched by segment; a path servers read in different ways refused; the path sent in one plain form; every redirect hop's path checked | Sending a secret to an endpoint you did not name on an allowed host, including through `..`, `%2e%2e`, `%2F`, `//`, `;`, `\`, `%5C`, double encoding, overlong UTF-8 and characters that fold to `.` or `/` | A server's own routing of an allowed path (limit 1) |
 | Request headers allow-listed: a default set, the headers a secret is placed in, and `request_headers`; `Range`, `If-Range` and method overrides never sent; no `_method` parameter beside a secret | Reading a stored value back in pieces with ranges, which redaction cannot match; running a request with a method the secret may not use; headers a backend reads in ways the policy cannot see | A header the policy adds on purpose; an API that takes its action from the body (limit 1) |
-| Confirmation by the person (`confirm`), through MCP elicitation: one exact call, once, within `confirm_timeout_seconds`; anything but an explicit allow refuses; no redirect followed after it | An injected write the person did not expect, when the client shows the question | A client or hook that answers by itself; an agent with its own MCP client; a person who allows without reading (limit 4) |
+| Confirmation by the person (`confirm`), through MCP elicitation: one exact call, once, within `confirm_timeout_seconds`; anything but an explicit allow refuses (a cancelled call and a client gone away too); no redirect followed after it; every question in the audit log as it is asked | An injected write the person did not expect, when the client shows the question | A client or hook that answers by itself; an agent with its own MCP client; a person who allows without reading (limit 4) |
 | Policy approval: the broker serves only the policy a person last approved; the approval's hash kept in the keychain or sealed in the encrypted file; `policy approve` shows what changed and asks for a typed code at a terminal | An edit of the policy file (by a tool, a script or a prompt injection) taking effect without a person seeing it | An agent with a shell on the same account (limit 4) |
 | Wildcard hosts refused over a public suffix: a single label, a country's shared second level, a short list of shared hosting domains | `*.com` or `*.github.io` letting a secret go to a name anyone can register | A shared domain not on the list (limit 8) |
 | Names in the policy matched to the end of the text; `policy add` writes only text that reads back as the same policy | A name with a trailing newline; a description with a control character making a policy the broker cannot start with | |
@@ -237,13 +250,13 @@ runs as could do.
 | Response headers allow-listed; `Set-Cookie` and authorization headers never returned; header values and the reason phrase redacted as the bytes that came (so UTF-8 in a header is found) | Session cookies and credentials in headers | A backend putting them in the body (redacted only if they are stored values) |
 | Compressed bodies withheld (limit 2 lists what is recognized) | Values hidden from redaction by gzip, zlib or similar, however the answer labels it | Raw deflate or brotli sent as plain binary; a compressed stream inside another file |
 | Errors described by the broker in its own words, then redacted (withheld if they hold a value the call did not send); exceptions never passed through, the TLS probe's included | Values inside library error messages (for example an invalid header value) | |
-| Audit log (mode 0600) of callers, secret names, hosts, methods, statuses and reasons; every field redacted like an answer; a hash chain whose end is anchored in the keychain, written by every broker process in turn under a lock, rotated without deleting; a call whose line cannot be written is reported as done, and no call goes ahead until the log can be written | Knowing afterwards who used what where; a line changed, removed, inserted or cut off the end of the file, found by `audit verify`; a value in a field that came from a backend (a redirect's host) | Preventing misuse in the moment; whatever runs as the broker's OS account rewriting the file and the anchor together (limit 11) |
-| Rate limit per secret, counting each redirect hop that sends it again and each answer that holds it unsent | Bulk misuse | A few harmful calls; calls that send no secret |
+| Audit log (mode 0600) of callers, secret names, hosts, methods, statuses and reasons, and of every question put to the person, answered or not; every field redacted like an answer; a hash chain whose end is anchored in the keychain, written by every broker process in turn under a lock, rotated without deleting; a call whose line cannot be written is reported as done, and no call goes ahead until the log can be written | Knowing afterwards who used what where; a line changed, removed, inserted or cut off the end of the file, found by `audit verify`; a value in a field that came from a backend (a redirect's host) | Preventing misuse in the moment; whatever runs as the broker's OS account rewriting the file and the anchor together (limit 11) |
+| Rate limit per secret, counting each redirect hop that sends it again and each answer that holds it unsent; and per caller for calls that send no secret (`no_secret_rate_limit`, 60 a minute by default) | Bulk misuse; guesses at an echoing host tested one free "no" after another | A few harmful calls; many guesses packed into one call (limit 7) |
 | Values shorter than 8 characters refused, both to send and to watch for (no call goes ahead while one is stored) | Guessable values, and over-broad redaction of short strings | A guessable value of 8 or more characters (limit 7) |
 | A query parameter that holds a secret may not hold `;` | Servers that also split a query on `;` receiving the secret as another parameter | |
 | `generate_secret` creates under a lock and never replaces a value | Two calls at once in one broker process | Two broker processes sharing one store at the same moment |
 | Secret names starting `__secret_broker` reserved | The encrypted file's own key, kept in the keychain, being named, sent or replaced as a secret | |
-| HTTP transport: loopback by default, TLS required elsewhere, a token per caller checked against stored hashes in constant time before MCP, the token file read again when it changes, each caller limited to its own secrets (any other refused before a value is read or a request sent, and left out of `list_secrets`), every connection that is not HTTP (WebSocket) refused, DNS-rebinding guard on the Host header | Other people on the network, and web pages in a local browser, calling the broker; a caller using another caller's secrets, or learning that they exist; a revoked or replaced token, from its next request | A caller who has a token, within its secrets (limit 10) |
+| HTTP transport: loopback by default, TLS required elsewhere, a token per caller checked against stored hashes in constant time before MCP, the token file read again when it changes, each caller limited to its own secrets (any other refused before a value is read or a request sent, left out of `list_secrets`, and its value redacted as `[REDACTED]`, without its name), every connection that is not HTTP (WebSocket) refused, DNS-rebinding guard on the Host header | Other people on the network, and web pages in a local browser, calling the broker; a caller using another caller's secrets, or learning that they exist; a revoked or replaced token, from its next request | A caller who has a token, within its secrets (limit 10) |
 | Encrypted file store: AES-256-GCM, each value bound to its name, key from scrypt or the keychain, file mode 0600 | A copied file without its passphrase or keychain; swapped or edited entries | Someone with the passphrase file or keychain access |
 | AWS store read at use time with the runner's own credentials, never written | Values copied to the broker's disk | Whoever can read that AWS secret |
 | At start of `serve` and `set`: core dumps off, and debuggers refused (Linux: not dumpable; macOS: `PT_DENY_ATTACH`); the command stops if a step the system has fails | A crash leaving values in a core file; another process of the same account reading the broker's memory or `/proc` entries (Linux), or attaching a debugger | Root; a process with debugger rights reading memory on macOS; a program of the same account reading the store directly (limit 12) |
@@ -256,7 +269,8 @@ runs as could do.
 
 ## Redaction
 
-For each value the policy names, the broker replaces:
+For each value the policy names, the broker replaces, with `[REDACTED:NAME]` (or `[REDACTED]`,
+for an HTTP caller that may not use that secret):
 
 - the value itself, upper-cased and lower-cased;
 - the value as a JSON string writes it: each punctuation character as it is or as a `\u00XX`

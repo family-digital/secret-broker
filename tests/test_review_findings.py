@@ -140,6 +140,77 @@ def test_r5_a_refusal_never_runs_the_callers_own_text_through_redaction(setup, v
     assert "REDACTED" not in messages[0]
 
 
+# R5, what was left: a "no" was free ------------------------------------------------------------
+
+
+def test_r5_a_no_is_not_free_calls_that_send_no_secret_are_rate_limited(make_broker) -> None:
+    """R5, left over: an answer that held a value was withheld and charged, but a call that sent
+    no secret had no rate limit, so an agent could test one list of guesses per call, for free,
+    for as long as the answers came back "no". Now such calls take one from the caller's
+    `no_secret_rate_limit`, and past it are refused before anything is sent."""
+    now = [1000.0]
+    setup = make_broker(
+        clock=lambda: now[0],
+        secrets={"DOOR_CODE": {"hosts": []}},
+        no_secret_rate_limit="3/minute",
+    )
+    setup.store.values["DOOR_CODE"] = "48213579"
+    for guess in ("11111111", "22222222", "33333333"):
+        assert echo_body(setup, guess)["body"] is not None  # three misses
+    before = len(setup.backend.seen)
+    with pytest.raises(BrokerError, match=r"send no secret are over their rate limit \(3/minute\)"):
+        echo_body(setup, "48213579")
+    assert len(setup.backend.seen) == before, "nothing is sent past the limit"
+    with pytest.raises(BrokerError, match="rate limit"):
+        setup.broker.tls_info("other.example.test", setup.backend.port)  # it counts too
+    lines = [json.loads(line) for line in setup.audit_file.read_text().splitlines()]
+    assert [(line["outcome"], line.get("reason")) for line in lines[-2:]] == [
+        ("refused", "rate-limit")
+    ] * 2
+    now[0] += 61
+    assert echo_body(setup, "48213579")["body"] is None  # a minute later: withheld, as before
+
+
+def test_r5_calls_that_send_a_secret_do_not_take_from_the_no_secret_limit(setup) -> None:
+    api = {"X-Api-Key": "{{secret:API_TOKEN}}"}
+    for _ in range(70):
+        setup.broker.http_request("GET", setup.backend.url("/status/200"), headers=api)
+    assert echo_body(setup, "hello")["body"] is not None
+
+
+def test_r5_the_no_secret_limit_is_60_a_minute_unless_the_policy_says(make_broker) -> None:
+    """With no `no_secret_rate_limit` in the policy (every policy written before it existed), the
+    built-in limit applies."""
+    now = [1000.0]
+    setup = make_broker(clock=lambda: now[0])
+    assert setup.broker.policy.no_secret_rate_limit == "60/minute"
+    url = setup.backend.url("/status/200", host="other.example.test")
+    for _ in range(60):
+        assert setup.broker.http_request("GET", url)["status"] == 200
+    with pytest.raises(BrokerError, match=r"rate limit \(60/minute\)"):
+        setup.broker.http_request("GET", url)
+    now[0] += 60
+    assert setup.broker.http_request("GET", url)["status"] == 200
+    assert setup.broker.list_secrets()["no_secret_rate_limit"] == "60/minute"
+
+
+def test_r5_the_no_secret_limit_is_counted_per_caller(make_broker) -> None:
+    """Over HTTP each caller has its own count: one caller using up its calls does not stop
+    another, and none can use another's."""
+    setup = make_broker(clock=lambda: 1000.0, no_secret_rate_limit="2/hour")
+    url = setup.backend.url("/status/200", host="other.example.test")
+    outcomes = []
+    for name in ("ci", "ci", "ci", "laptop", "laptop", "laptop"):
+        reset = callers.current.set(callers.Caller(name))
+        try:
+            outcomes.append(setup.broker.http_request("GET", url)["status"])
+        except BrokerError:
+            outcomes.append("refused")
+        finally:
+            callers.current.reset(reset)
+    assert outcomes == [200, 200, "refused", 200, 200, "refused"]
+
+
 # R6: what common backends write ---------------------------------------------------------------
 
 

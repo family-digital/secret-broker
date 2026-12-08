@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 from typing import Any, Literal
 
 import anyio
+import anyio.lowlevel
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
@@ -48,14 +50,32 @@ def build(broker: Broker) -> MCPServer:
         except BrokerError as err:
             raise ToolError(str(err)) from None
 
-    async def confirmed(
-        question: Question | None, ctx: Context | None
-    ) -> Answer | InputRequiredResult | None:
-        """The person's answer when the call needs one, else None."""
-        return None if question is None else await confirmations.ask(ctx, question)
-
     async def in_thread(call: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
         return await anyio.to_thread.run_sync(functools.partial(run, call, *args, **kwargs))
+
+    async def confirmed(
+        question: Question | None, ctx: Context | None, call: Any
+    ) -> Answer | InputRequiredResult | None:
+        """The person's answer when the call needs one, else None. Every question asked is put
+        in the audit log first (`confirm-asked`); `call` is the broker's call, which refuses
+        (`confirm-cancelled`) if the call is cancelled or the client goes away meanwhile."""
+        if question is None:
+            return None
+
+        async def asking() -> None:
+            await in_thread(broker.asked, question)
+
+        try:
+            answer = await confirmations.ask(ctx, question, asking)
+            # The client may have gone away while it was asked (its stream closing ends the
+            # question, then cancels the call): then the call is not made, as if cancelled.
+            await anyio.lowlevel.checkpoint_if_cancelled()
+        except anyio.get_cancelled_exc_class():
+            # Nothing waits for the answer any more, but the log still gets the call's line.
+            with anyio.CancelScope(shield=True), contextlib.suppress(ToolError):
+                await in_thread(call, confirmation=Answer("gone"))
+            raise
+        return answer
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
     def list_secrets() -> dict[str, Any]:
@@ -83,18 +103,11 @@ def build(broker: Broker) -> MCPServer:
         selected headers and the body, with every copy of a secret replaced by [REDACTED:NAME].
         Redirects are followed only to hosts and paths every secret used may go to.
         """
-        answer = await confirmed(broker.question_for_http(method, url, headers, body), ctx)
+        call = functools.partial(broker.http_request, method, url, headers, body, follow_redirects)
+        answer = await confirmed(broker.question_for_http(method, url, headers, body), ctx, call)
         if isinstance(answer, InputRequiredResult):
             return answer
-        return await in_thread(
-            broker.http_request,
-            method,
-            url,
-            headers,
-            body,
-            follow_redirects,
-            confirmation=answer,
-        )
+        return await in_thread(call, confirmation=answer)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
     async def sign(
@@ -109,21 +122,12 @@ def build(broker: Broker) -> MCPServer:
 
         Returns the signature (and, for ed25519 and ml-dsa-65, the public key), never the key.
         """
-        question = broker.question_for_sign(
-            secret, algorithm, message, message_encoding, output_encoding
-        )
-        answer = await confirmed(question, ctx)
+        arguments = (secret, algorithm, message, message_encoding, output_encoding)
+        call = functools.partial(broker.sign, *arguments)
+        answer = await confirmed(broker.question_for_sign(*arguments), ctx, call)
         if isinstance(answer, InputRequiredResult):
             return answer
-        return await in_thread(
-            broker.sign,
-            secret,
-            algorithm,
-            message,
-            message_encoding,
-            output_encoding,
-            confirmation=answer,
-        )
+        return await in_thread(call, confirmation=answer)
 
     @mcp.tool(annotations=ToolAnnotations(openWorldHint=False))
     async def generate_secret(
@@ -137,10 +141,11 @@ def build(broker: Broker) -> MCPServer:
         Returns only the name: the value goes straight into the store. Use it afterwards
         through {{secret:NAME}}. Refused if the secret already has a value.
         """
-        answer = await confirmed(broker.question_for_generate(name, length, alphabet), ctx)
+        call = functools.partial(broker.generate_secret, name, length, alphabet)
+        answer = await confirmed(broker.question_for_generate(name, length, alphabet), ctx, call)
         if isinstance(answer, InputRequiredResult):
             return answer
-        return await in_thread(broker.generate_secret, name, length, alphabet, confirmation=answer)
+        return await in_thread(call, confirmation=answer)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
     def tls_info(host: str, port: int = 443) -> dict[str, Any]:

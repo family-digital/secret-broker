@@ -15,6 +15,7 @@ import re
 import secrets
 import socket
 import ssl
+import sys
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -39,6 +40,12 @@ from secret_broker.policy import SecretPolicy
 from secret_broker.stores import Stores
 
 HOSTS = ("api.example.test", "other.example.test", "evil.example.test", "localhost")
+
+# Windows has no POSIX file modes: a file is as private as its folder's access list, which the
+# broker does not change (its folder is under the user's own profile).
+WINDOWS = sys.platform == "win32"
+POSIX_MODES = not WINDOWS
+posix_modes = pytest.mark.skipif(WINDOWS, reason="Windows has no POSIX file modes")
 
 
 @pytest.fixture

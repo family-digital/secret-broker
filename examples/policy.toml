@@ -14,6 +14,10 @@ timeout_seconds = 20
 request_headers = ["x-acme-org"]
 # How long the broker waits for the person to answer a confirmation, in seconds.
 confirm_timeout_seconds = 120
+# How many calls that send no secret (an http_request without a placeholder, a tls_info) each
+# caller may make. Their answers are still checked for every stored value, so this keeps an agent
+# from testing guesses at an echoing host for free. 60/minute when left out.
+no_secret_rate_limit = "60/minute"
 # The broker serves this policy only once a person has approved it: after any edit, run
 # `secret-broker policy approve` in a terminal to see the changes and approve them.
 

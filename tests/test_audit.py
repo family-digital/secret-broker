@@ -4,6 +4,7 @@ cut-off line shows in `audit verify`; several processes write one chain; rotatio
 from __future__ import annotations
 
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from secret_broker.audit import (
 )
 from secret_broker.broker import Broker, BrokerError
 from secret_broker.redact import forms
+from tests.conftest import POSIX_MODES, WINDOWS, posix_modes
 from tests.test_mcp_server import broker_env, cli
 
 
@@ -186,6 +188,7 @@ def test_a_line_written_after_tampering_keeps_it_visible(log, change) -> None:
         assert report.notes[0].startswith("the log starts at seq 6")
 
 
+@posix_modes
 def test_the_log_and_its_lock_are_private(log) -> None:
     log.write_text('{"time": "2026-12-01T00:00:00+00:00", "tool": "sign", "outcome": "ok"}\n')
     log.chmod(0o644)
@@ -286,7 +289,31 @@ def test_rotation_keeps_one_chain_across_files(log) -> None:
     assert report.intact, report.text()
     assert (report.first_seq, report.last_seq, report.lines) == (1, 20, 20)
     for path in files:
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert not POSIX_MODES or stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_a_held_log_rotates_later_and_loses_no_line(log, monkeypatch, capsys) -> None:
+    """Windows cannot rename a file another handle holds open (`audit show --follow`, a log
+    shipper). That once failed the line, and so stopped the broker: now the line goes on the end
+    of the file, the broker says so once, and the next line rotates it."""
+    anchor = MemoryAnchor()
+    audit = Audit(log, anchor, max_bytes=300)
+    write(audit, 2)
+    rename = os.rename
+
+    def held(source, target):  # type: ignore[no-untyped-def]
+        raise PermissionError(13, "The process cannot access the file")
+
+    monkeypatch.setattr(os, "rename", held)
+    write(audit, 3)
+    assert history(log) == [log]
+    monkeypatch.setattr(os, "rename", rename)
+    write(audit, 1)
+    assert [f.name for f in history(log)] == ["audit.log.1", "audit.log"]
+    assert capsys.readouterr().err.count("could not be renamed to rotate it") == 1
+    report = verify(log, anchor)
+    assert report.intact, report.text()
+    assert (report.first_seq, report.last_seq) == (1, 6)
 
 
 def test_a_removed_file_in_the_middle_breaks_the_chain_and_an_oldest_one_is_noted(log) -> None:
@@ -388,6 +415,11 @@ def test_since_without_a_zone_is_local_time_and_nonsense_is_refused() -> None:
         parse_since("yesterday")
 
 
+@pytest.mark.skipif(
+    WINDOWS,
+    reason="Windows cannot rename a file another handle holds open: a followed log rotates only "
+    "once the follower lets it go (test_a_held_log_rotates_later_and_loses_no_line)",
+)
 def test_follow_prints_new_lines_across_rotation(log) -> None:
     audit = Audit(log, max_bytes=500)
     write(audit, 2)

@@ -85,3 +85,20 @@ def test_other_byte_encodings_are_redacted_in_bytes(codec: str) -> None:
     out = redactor.apply("before ".encode(codec) + value.encode(codec) + " after".encode(codec))
     assert value.encode(codec) not in out
     assert b"[REDACTED:T]" in out
+
+
+def test_an_unnamed_value_is_redacted_without_its_name_in_every_form() -> None:
+    """A secret an HTTP caller may not use is replaced by [REDACTED]: the marker must not tell
+    the caller that the secret exists. Its other forms are found as before, and `matched` still
+    knows which value it was."""
+    other = "o_" + secrets.token_urlsafe(18) + "/+="
+    redactor = Redactor({"MINE": VALUE, "HIDDEN": other}, unnamed=["HIDDEN"])
+    echoes = [other, quote(other, safe=""), base64.b64encode(other.encode()).decode()]
+    echoes += [other.encode().hex(), json.dumps(other)]
+    out = redactor.text(" ".join([VALUE, *echoes]))
+    assert out.split(" ")[0] == "[REDACTED:MINE]"
+    assert out.count("[REDACTED]") == len(echoes)
+    assert "HIDDEN" not in out
+    for form in forms(other):
+        assert form not in out.encode()
+    assert redactor.matched == {"MINE", "HIDDEN"}

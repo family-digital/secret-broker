@@ -1,8 +1,8 @@
 """The audit log: one JSON line per tool call, naming secrets but never holding a value or body.
 
 Each line has: time (UTC), the caller (`stdio`, or an HTTP caller's token name), tool, outcome
-(ok, refused, error), the secret names used, the destination host, the method, the HTTP status,
-and for a refusal a short reason code.
+(ok, refused, error, or asked for a question put to the person), the secret names used, the
+destination host, the method, the HTTP status, and for a refusal a short reason code.
 
 The lines form a hash chain. Each line carries `seq`, its number in the chain, and `prev`, the
 SHA-256 of the line before it (of nothing, for the first line). Changing, removing or inserting a
@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from secret_broker import callers
+from secret_broker.config import BINARY
 
 EMPTY = hashlib.sha256(b"").hexdigest()  # `prev` of the first line
 MAX_BYTES = 10 * 1024 * 1024
@@ -43,7 +44,8 @@ LOCK_WAIT_SECONDS = 10.0
 ANCHOR_PREFIX = "__secret_broker_audit_anchor_"
 FIELDS = ("time", "caller", "tool", "outcome", "secrets", "host", "method", "status", "reason")
 CHAIN_FIELDS = ("unanchored", "seq", "prev")
-OUTCOMES = ("ok", "refused", "error")
+# "asked": a question went to the person (reason confirm-asked); the call's own line follows.
+OUTCOMES = ("ok", "refused", "error", "asked")
 
 
 def digest(line: bytes) -> str:
@@ -112,7 +114,7 @@ class KeychainAnchor:
 
 # Locking -----------------------------------------------------------------------------------------
 
-if sys.platform == "win32":  # pragma: no cover (CI runs on Linux; macOS and Linux use flock)
+if sys.platform == "win32":  # pragma: no cover (CI runs it on Windows; macOS and Linux use flock)
     import msvcrt
 
     def _try_lock(descriptor: int, shared: bool) -> bool:
@@ -151,7 +153,7 @@ def locked(log: Path, shared: bool = False) -> Iterator[None]:
 
     flock locks belong to an open file, so threads and processes exclude each other alike.
     """
-    descriptor = os.open(lock_path(log), os.O_RDWR | os.O_CREAT, 0o600)
+    descriptor = os.open(lock_path(log), os.O_RDWR | os.O_CREAT | BINARY, 0o600)
     held = False
     try:
         deadline = time.monotonic() + LOCK_WAIT_SECONDS
@@ -313,7 +315,8 @@ class Audit:
         entry["seq"], entry["prev"] = seq, prev
         data = json.dumps(entry).encode("utf-8")
         payload = (b"\n" if self._cut_short() else b"") + data + b"\n"
-        descriptor = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | BINARY
+        descriptor = os.open(self.path, flags, 0o600)
         try:
             if hasattr(os, "fchmod") and os.fstat(descriptor).st_mode & 0o077:
                 os.fchmod(descriptor, 0o600)
@@ -334,7 +337,16 @@ class Audit:
             return
         rotated = _rotated(self.path)
         number = rotated[-1][0] + 1 if rotated else 1
-        os.rename(self.path, self.path.with_name(f"{self.path.name}.{number}"))
+        try:
+            os.rename(self.path, self.path.with_name(f"{self.path.name}.{number}"))
+        except PermissionError:
+            # Windows cannot rename a file another handle holds open (`audit show --follow`, or a
+            # log shipper): the line goes on the end of this file, and the next line tries again.
+            # A rotation that cannot happen never stops the log.
+            self._once(
+                f"{self.path.name} could not be renamed to rotate it (another program holds it "
+                "open, or its folder is read-only); it grows until it can be"
+            )
 
     def _reverse(self) -> Iterator[bytes]:
         assert self.path is not None
@@ -393,13 +405,16 @@ class Audit:
 
     def _warn(self, message: str) -> None:
         """Once per process: a failing anchor never fails a call, but should not go unseen."""
+        self._once(
+            f"{message}; `secret-broker audit verify` will report the end of the log as not "
+            "anchored"
+        )
+
+    def _once(self, message: str) -> None:
+        """Say something on stderr, once per process."""
         if message not in self._warned:
             self._warned.add(message)
-            print(
-                f"secret-broker: {message}; `secret-broker audit verify` will report the end of "
-                "the log as not anchored",
-                file=sys.stderr,
-            )
+            print(f"secret-broker: {message}", file=sys.stderr)
 
 
 # Verifying ---------------------------------------------------------------------------------------

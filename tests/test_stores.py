@@ -19,6 +19,7 @@ from secret_broker.stores import (
     KeychainStore,
     StoreError,
 )
+from tests.conftest import POSIX_MODES
 
 
 class MemoryKeyring(KeyringBackend):
@@ -86,7 +87,7 @@ def test_encrypted_file_round_trip_with_a_passphrase(tmp_path, passphrase_file) 
     store.set("B", "other-" + secrets.token_hex(8))
     text = (tmp_path / "secrets.enc.json").read_text()
     assert value not in text
-    assert (tmp_path / "secrets.enc.json").stat().st_mode & 0o077 == 0
+    assert not POSIX_MODES or (tmp_path / "secrets.enc.json").stat().st_mode & 0o077 == 0
     # a fresh store (a new process) reads it back
     assert file_store(tmp_path, passphrase_file).get(secret("A")) == value
     assert store.delete("A") and store.get(secret("A")) is None

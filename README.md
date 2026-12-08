@@ -7,8 +7,9 @@ The agent writes a placeholder, `{{secret:NAME}}`, where the value belongs. The 
 request against a policy you wrote, puts the value in, sends the request itself, and returns the
 answer with every copy of every stored value replaced by `[REDACTED:NAME]`: raw, and in the
 encodings a backend is likely to echo it in (base64, URL encoding, hex, JSON and HTML escaping,
-and others listed in the [threat model](docs/threat-model.md#redaction)). Values are entered by
-a person on the command line, never through the model.
+and others listed in the [threat model](docs/threat-model.md#redaction)). An HTTP caller sees a
+secret it may not use as `[REDACTED]`, without its name. Values are entered by a person on the
+command line, never through the model.
 
 **Status: 0.1.0.** Reviewed once by its maintainers (2026-12-03); not independently audited. Read
 the threat model's limits before you rely on it.
@@ -47,7 +48,7 @@ hidden prompt instead.
 
 ## Install and start
 
-Needs Python 3.12 or later and [uv](https://docs.astral.sh/uv/), on macOS or Linux.
+Needs Python 3.12 or later and [uv](https://docs.astral.sh/uv/), on macOS or Linux ([On Windows](#on-windows) says what differs there).
 
 ```sh
 cd secret-broker                               # in a clone of this repository
@@ -211,6 +212,7 @@ A TOML file with no values in it, `~/.config/secret-broker/policy.toml` (or
 | `max_response_bytes`, `timeout_seconds`, `max_redirects`, `response_headers` | Limits, and extra response headers to return (`set-cookie` and authorization headers never are) |
 | `request_headers` | Extra request headers a call may send. Without it a call may send `Accept`, `Accept-Language`, `Cache-Control`, `Content-Language`, `Content-Type`, `Idempotency-Key`, the `If-Match`/`If-None-Match`/`If-Modified-Since`/`If-Unmodified-Since` headers, `Prefer`, `User-Agent`, `X-Request-Id`, and the headers any secret is placed in. `Range`, `If-Range` and the method overrides (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) are never sent: a range reads a stored value back in pieces redaction cannot match, and an override runs another method than the one checked. A call that uses a secret may not name `_method` in its query or body either |
 | `confirm_timeout_seconds` | How long to wait for the person's answer to a confirmation; default 120 |
+| `no_secret_rate_limit` | How many calls that send no secret (an `http_request` without a placeholder, a `tls_info`) each caller may make: each HTTP caller its own count, the stdio session its own. Default `60/minute` when the key is absent, so a policy written before it existed needs no new approval. Such an answer is still checked for every stored value, so without a limit each "no" to a guess at an echoing host would be free (threat model, limit 7) |
 
 Edit it with `secret-broker policy add|remove|check|show`, or by hand and then
 `secret-broker policy check` and `secret-broker policy approve`. The broker reads it at start:
@@ -262,7 +264,12 @@ is asked only about secrets its token may use.
 - Only an explicit allow counts. A decline, a cancel, no answer within `confirm_timeout_seconds`,
   an answer that does not fit, or a client without elicitation refuses the call, with a reason and
   an audit line (`confirm-declined`, `confirm-cancelled`, `confirm-timeout`, `confirm-invalid`,
-  `confirm-unsupported`, `confirm-failed`).
+  `confirm-unsupported`, `confirm-failed`). So does a call cancelled, or a client that goes away,
+  while the question is open (`confirm-cancelled`).
+- Every question goes in the audit log as it is asked (outcome `asked`, reason `confirm-asked`),
+  and the call's own line follows its answer. A 2026-07-28 client that never calls again with an
+  answer leaves the `asked` line alone; if that line cannot be written, the question is not asked
+  and nothing is sent.
 - An answer is for that one call, once (`confirm-reused` otherwise). A redirect after a confirmed
   request is not followed: the answer says where it led, and calling there asks again.
 - It works with both ways MCP asks: a request to the client during the call (protocol versions
@@ -301,7 +308,9 @@ secret-broker token revoke ci                  # its next request gets 401; no r
 
 `list_secrets` shows a caller only its secrets, and a call that uses any other (in a placeholder,
 `sign` or `generate_secret`) is refused before anything is read or sent, with the same words as a
-secret that does not exist. Each audit line names its caller. `--secrets` or `--all-secrets` is
+secret that does not exist. Nothing else names the others to it either: their values are
+redacted as `[REDACTED]`, without a name, and a note or refusal about one says "another stored
+value". Each audit line names its caller. `--secrets` or `--all-secrets` is
 required: a token for every secret is a choice you make, not the default. Names you give that
 are not in the policy yet are allowed, with a note.
 
@@ -315,8 +324,9 @@ caller `default`, with every secret, as before.
 ## Audit log
 
 `~/.config/secret-broker/audit.log` (mode 0600): one JSON line per tool call with the time, the
-caller (`stdio`, or an HTTP caller's name), tool, outcome, secret names, destination host,
-method, HTTP status and, for a refusal, a reason code. Never a value, a body or a token. `token
+caller (`stdio`, or an HTTP caller's name), tool, outcome (`ok`, `refused`, `error`, or `asked`
+for a question put to the person), secret names, destination host, method, HTTP status and, for
+a refusal, a reason code. Never a value, a body or a token. `token
 new` and `token revoke` are logged too, as the caller `cli`.
 
 ```sh
@@ -333,14 +343,32 @@ latest seq and hash are also kept in the keychain (the anchor, under the policy'
 file becomes `audit.log.1` (then `.2`, and so on; none is deleted) and the chain runs on across
 them. Lines from older versions, without `seq`, are kept and reported as not checked.
 
-Without a keychain (in a container, say), run `serve --audit-anchor none` and
-`audit verify --anchor none`: changes in the middle still show, lines cut off the end do not. If
+Without a keychain (in a container using the `aws` store, say), run `serve --audit-anchor none`
+and `audit verify --anchor none`: changes in the middle still show, lines cut off the end do not
+([hosting.md](docs/hosting.md) says what holds instead). If
 the anchor cannot be written, calls go on and the broker warns once on stderr. If the log itself
 cannot be written, the call that found out says so (and that it went through), and the broker
 sends nothing more until the log can be written; the lines it held are written then.
 
 This shows tampering; it does not prevent it. Whatever runs as the broker's OS account can
 rewrite the file and the anchor together ([threat model](docs/threat-model.md), limit 11).
+
+## On Windows
+
+CI runs the test suite on Windows (Python 3.14; not a required check), but `install.sh` is a POSIX
+shell script: follow the steps its first lines list by hand. What differs there:
+
+- Files have no POSIX modes. The broker's files are as private as their folder's access list, so
+  keep its folder under your own profile (the default, `%USERPROFILE%\.config\secret-broker`).
+- The audit log locks with `msvcrt` rather than `flock`. That lock has no shared mode, so two
+  readers (`audit verify`) take turns, as writers do.
+- A file another program holds open cannot be renamed, so the log does not rotate while one does
+  (`audit show --follow`, a log shipper): it grows past 10 MiB, says so once on stderr, and
+  rotates once it is free.
+- The start-up steps against core dumps and debuggers are skipped, with a warning (threat model,
+  limit 3), and `secret-broker doctor`, which checks Unix owners and modes, says so and stops.
+- The tests that need POSIX file modes, a pseudo-terminal or Linux or macOS process controls are
+  skipped, each with its reason.
 
 ## Development
 

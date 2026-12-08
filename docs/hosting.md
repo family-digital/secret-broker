@@ -24,6 +24,14 @@ same service credentials and nobody should hold those credentials on a laptop.
   does one HTTPS request per call.
 - **The policy** is a file baked into the image or mounted read-only from configuration, changed
   by pull request and review like code. The broker reads it at start, so a change is a restart.
+  It serves only a policy a person approved, and the approval is kept in the keychain unless the
+  policy's default store is `file`. A container has no keychain, so set `[store] default =
+  "file"` with `file_key = "passphrase-file"` there, and `store = "aws"` on each secret: the
+  encrypted file then holds the approval and no value. A person approves the reviewed policy at a
+  terminal (`secret-broker policy approve`) before the image is built, and the image carries
+  `policy.toml`, `secrets.enc.json`, its passphrase file and `policy.approved.json` together.
+  With the `aws` store as the default and no keychain, `serve` stops: the keychain cannot be
+  read. Whoever builds the image can approve what they like; the review is the check that holds.
 - **The store** is the cloud's secret store (the `aws` store with AWS Secrets Manager), read at
   use time with the task's own role. Grant that role read access to exactly the secrets the policy
   names (for example everything under one prefix), and nothing else; nobody's laptop needs them.
@@ -33,9 +41,17 @@ same service credentials and nobody should hold those credentials on a laptop.
   so it can be kept and searched like any service log. Alert on bursts of refusals, and on
   `caller-not-allowed` and `audit-unavailable` reasons. The copy in the log service is the record
   that holds: whoever controls the task can rewrite the file in it. Each line keeps its `seq` and
-  `prev`, so a gap or an edit shows in the shipped copy too; a container has no keychain, so run
-  `serve --audit-anchor none` there. If the log cannot be written, the broker stops sending until
-  it can.
+  `prev`, so a gap or an edit shows in the shipped copy too. If the log cannot be written, the
+  broker stops sending until it can.
+- **No keychain, no anchor.** A broker on a host with no keychain, such as a container using the
+  `aws` store, runs with `serve --audit-anchor none` (and `audit verify --anchor none`). What that
+  gives up: the anchor is the second place that records where the chain ends, so without it lines
+  cut off the end of `audit.log`, or an end rewritten with a fresh chain, no longer show in
+  `audit verify`; a change, insertion or removal in the middle still does. The shipped copy takes
+  the anchor's place: it holds each line as it was written, so compare its last `seq` with the
+  file's when you check. Lines written after the last one shipped (the sidecar's lag) have no
+  such check. Without `--audit-anchor none`, every call still goes through, but the broker warns
+  once on stderr and `audit verify` fails, saying it could not check the end.
 - **Egress** only to the hosts in the policy where the network can enforce it (an egress proxy or
   DNS firewall); the broker enforces it anyway.
 

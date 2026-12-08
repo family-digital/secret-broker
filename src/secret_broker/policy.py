@@ -17,6 +17,9 @@ The policy file is TOML and holds no secret values. Everything it does not allow
     paths = ["/v1/items/**"]                   # only these paths; default: any path
     rate_limit = "60/minute"
     confirm = "writes"                         # ask the person first: never | writes | always
+
+A global `no_secret_rate_limit` (default 60/minute) bounds the calls each caller makes without a
+secret.
 """
 
 from __future__ import annotations
@@ -43,6 +46,18 @@ HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 QUERY_NAME = re.compile(r"^[A-Za-z0-9._~-]+\Z")
 RATE = re.compile(r"^(?P<count>[0-9]+)/(?P<unit>second|minute|hour|day)\Z")
 RATE_SECONDS = {"second": 1, "minute": 60, "hour": 3600, "day": 86400}
+# How many calls that send no secret (an http_request without a placeholder, a tls_info) each
+# caller may make, when the policy does not say. Each such answer is still checked for every
+# stored value, so without a limit every "no" to a guess would be free (threat model, limit 7).
+NO_SECRET_RATE_LIMIT = "60/minute"  # noqa: S105 (a rate, not a password)
+
+
+def parse_rate(text: str) -> tuple[int, int]:
+    """A rate limit (60/minute) as (count, window in seconds)."""
+    m = RATE.match(text)
+    assert m  # checked when the policy was read
+    return int(m["count"]), RATE_SECONDS[m["unit"]]
+
 
 # Request headers. The broker sends only headers it allows: these, the headers any secret is
 # placed in, and those the policy's `request_headers` names.
@@ -196,9 +211,7 @@ class SecretPolicy:
         """The rate limit as (count, window in seconds), or None."""
         if not self.rate_limit:
             return None
-        m = RATE.match(self.rate_limit)
-        assert m  # checked when the policy was read
-        return int(m["count"]), RATE_SECONDS[m["unit"]]
+        return parse_rate(self.rate_limit)
 
 
 @dataclass(frozen=True)
@@ -225,6 +238,7 @@ class Policy:
     response_headers: tuple[str, ...] = ()
     request_headers: tuple[str, ...] = ()
     confirm_timeout_seconds: float = 120.0
+    no_secret_rate_limit: str = NO_SECRET_RATE_LIMIT
     store: StoreSettings = field(default_factory=StoreSettings)
 
     def any_host_allowed(self, host: str, port: int) -> bool:
@@ -594,6 +608,7 @@ def parse(raw: dict[str, Any]) -> Policy:
             "response_headers",
             "request_headers",
             "confirm_timeout_seconds",
+            "no_secret_rate_limit",
             "store",
         },
     )
@@ -648,6 +663,11 @@ def parse(raw: dict[str, Any]) -> Policy:
     ca_file = raw.get("ca_file")
     if ca_file is not None:
         _string("policy", "ca_file", ca_file)
+    # Absent, the built-in default: a policy written before the key existed reads as the same
+    # data, so its approval still holds.
+    no_secret_rate = raw.get("no_secret_rate_limit", NO_SECRET_RATE_LIMIT)
+    if not (isinstance(no_secret_rate, str) and RATE.match(no_secret_rate)):
+        raise PolicyError("policy: no_secret_rate_limit should look like 60/minute")
     return Policy(
         secrets=secrets,
         allowed_hosts=allowed_hosts,
@@ -659,6 +679,7 @@ def parse(raw: dict[str, Any]) -> Policy:
         response_headers=headers,
         request_headers=request_headers,
         confirm_timeout_seconds=float(numbers["confirm_timeout_seconds"]),
+        no_secret_rate_limit=no_secret_rate,
         store=_store(raw.get("store", {})),
     )
 
@@ -699,6 +720,7 @@ _TOP_ORDER = (
     "response_headers",
     "request_headers",
     "confirm_timeout_seconds",
+    "no_secret_rate_limit",
 )
 
 

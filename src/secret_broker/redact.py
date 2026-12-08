@@ -53,8 +53,10 @@ _HEX_TEXT = re.compile(r"^(?:[0-9a-fA-F]{2})+$")
 _MIN_DECODED = 6
 
 
-def marker(name: str) -> str:
-    return f"[REDACTED:{name}]"
+def marker(name: str | None) -> str:
+    """What a value is replaced with: [REDACTED:NAME], or [REDACTED] when the name is not to be
+    shown (a secret the HTTP caller may not use, whose name it is not told)."""
+    return "[REDACTED]" if name is None else f"[REDACTED:{name}]"
 
 
 def _b64_cores(raw: bytes, encode) -> set[bytes]:  # type: ignore[no-untyped-def]
@@ -367,17 +369,20 @@ def _shared_prefix(a: bytes, b: bytes) -> int:
 
 
 class Redactor:
-    """Replaces the values it was given, and their encodings, with [REDACTED:NAME].
+    """Replaces the values it was given, and their encodings, with [REDACTED:NAME], or with
+    [REDACTED] for the names in `unnamed`.
 
-    `matched` collects the names of the values it has replaced, so a caller can tell which values
-    an output held.
+    `matched` collects the names of the values it has replaced (named or not), so a caller can
+    tell which values an output held.
     """
 
-    def __init__(self, values: Mapping[str, str]) -> None:
+    def __init__(self, values: Mapping[str, str], unnamed: Iterable[str] = ()) -> None:
         patterns: dict[bytes, str] = {}
         for name, value in values.items():
             for form in forms(value):
                 patterns.setdefault(form, name)
+        hidden = frozenset(unnamed)
+        self._markers = {name: marker(None if name in hidden else name).encode() for name in values}
         self._names = patterns
         self._pattern = re.compile(_trie_pattern(patterns)) if patterns else None
         self.longest = max((len(p) for p in patterns), default=0)
@@ -386,7 +391,7 @@ class Redactor:
     def _replace(self, m: re.Match[bytes]) -> bytes:
         name = self._names[m.group(0)]
         self.matched.add(name)
-        return marker(name).encode()
+        return self._markers[name]
 
     def apply(self, data: bytes) -> bytes:
         if self._pattern is None:

@@ -269,7 +269,9 @@ def test_a_folder_above_counts(tmp_path):
     assert stat.S_IMODE(deep.stat().st_mode)  # still there
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can write any folder")
+@pytest.mark.skipif(
+    sys.platform != "win32" and os.geteuid() == 0, reason="root can write any folder"
+)
 def test_what_counts_in_an_environment_it_cannot_write(tmp_path):
     # A root-owned environment, as this account sees it: bin/python is a link (its own mode
     # means nothing; on Linux every link is 0777), and uv's .lock is writable by everyone on

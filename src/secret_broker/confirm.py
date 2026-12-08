@@ -15,6 +15,9 @@ Two ways to ask, by the protocol version the client speaks:
   made for this process) and binds it to the tool and its arguments; the broker adds the time it
   asked and a one-time number, so an answer counts once and only within the timeout.
 
+Just before a question goes to the client, `asking` runs: the server writes the audit line
+`confirm-asked` there, so a question that never gets an answer is on record too.
+
 What this does not do: it trusts the MCP client to show the question to a person and report their
 answer. A client can be set to answer by itself (Claude Code's `Elicitation` hooks can), and an
 agent that can run its own MCP client against the broker can accept its own calls. See the threat
@@ -26,7 +29,7 @@ from __future__ import annotations
 import json
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import anyio
@@ -80,6 +83,10 @@ def answer_from(result: Any, question: Question) -> Answer:
     return Answer("accept", question.digest()) if approval.allow is True else Answer("decline")
 
 
+async def _nothing() -> None:
+    return None
+
+
 class Confirmations:
     """Asks the person, by whichever way the client speaks. One per server."""
 
@@ -88,20 +95,34 @@ class Confirmations:
         self.clock = clock
         self._used: dict[str, float] = {}  # one-time numbers already answered, and when
 
-    async def ask(self, ctx: Any, question: Question) -> Answer | InputRequiredResult:
+    async def ask(
+        self,
+        ctx: Any,
+        question: Question,
+        asking: Callable[[], Awaitable[None]] = _nothing,
+    ) -> Answer | InputRequiredResult:
+        """The person's answer, or (from 2026-07-28) the question to return. `asking` runs just
+        before a question goes to the client, and not when none does (a client that cannot ask,
+        or one that calls again with its answer); if it raises, nothing is asked."""
         if ctx is None or not can_ask(ctx):
             return Answer("unsupported")
         version = ctx.protocol_version
         if version is not None and is_version_at_least(version, INPUT_REQUIRED_VERSION):
-            return self._round(ctx, question)
-        return await self._ask_now(ctx, question)
+            return await self._round(ctx, question, asking)
+        return await self._ask_now(ctx, question, asking)
 
-    async def _ask_now(self, ctx: Any, question: Question) -> Answer:
+    async def _ask_now(
+        self, ctx: Any, question: Question, asking: Callable[[], Awaitable[None]]
+    ) -> Answer:
         """Before 2026-07-28: ask the client in the middle of the call, and wait."""
         try:
             session = ctx.request_context.session
             if not session.can_send_request:
                 return Answer("unsupported")
+        except Exception:  # never its text
+            return Answer("failed")
+        await asking()
+        try:
             with anyio.fail_after(self.timeout):
                 result = await session.elicit_form(
                     message=question.text(),
@@ -114,13 +135,16 @@ class Confirmations:
             return Answer("failed")
         return answer_from(result, question)
 
-    def _round(self, ctx: Any, question: Question) -> Answer | InputRequiredResult:
+    async def _round(
+        self, ctx: Any, question: Question, asking: Callable[[], Awaitable[None]]
+    ) -> Answer | InputRequiredResult:
         """From 2026-07-28: return the question, and read the answer when the client calls again
         with it and the state this broker gave."""
         digest = question.digest()
         state = _state(ctx.request_state)
         response = (ctx.input_responses or {}).get(KEY)
         if state is None or state.get("q") != digest or response is None:
+            await asking()
             return self._question(question)
         now = self.clock()
         self._used = {n: t for n, t in self._used.items() if now - t <= 2 * self.timeout + 60}

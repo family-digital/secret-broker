@@ -8,6 +8,7 @@ call, protocol versions before 2026-07-28) and "auto" (the 2026-07-28 InputRequi
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -15,10 +16,12 @@ import anyio
 import httpx2
 import pytest
 from mcp import Client
+from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp_types import ElicitResult, InputRequiredResult
 
 from secret_broker import callers
+from secret_broker import policy as policy_module
 from secret_broker.broker import Answer, BrokerError
 from secret_broker.http_auth import new_token
 from secret_broker.redact import forms
@@ -398,8 +401,10 @@ async def test_an_http_caller_is_asked_about_by_name(make_broker, backend, tmp_p
     assert "Caller: ci" in allows.asked[0] and "Caller: laptop" in declines.asked[0]
     assert len(backend.seen) == before + 1
     lines = [json.loads(line) for line in setup.audit_file.read_text().splitlines()]
-    assert [(line["caller"], line["outcome"]) for line in lines[-2:]] == [
+    assert [(line["caller"], line["outcome"]) for line in lines[-4:]] == [
+        ("ci", "asked"),
         ("ci", "ok"),
+        ("laptop", "asked"),
         ("laptop", "refused"),
     ]
 
@@ -456,3 +461,150 @@ async def test_a_caller_is_not_asked_about_a_secret_it_may_not_use(make_broker, 
     assert result.is_error and "available to this caller" in result.content[0].text
     assert person.asked == []
     assert last_audit(setup)["reason"] == "caller-not-allowed"
+
+
+# Every question asked is on record, answered or not --------------------------------------------
+
+
+def audit_rows(setup) -> list[tuple[str, str, str | None]]:  # type: ignore[no-untyped-def]
+    rows = [json.loads(line) for line in setup.audit_file.read_text().splitlines()]
+    return [(row["tool"], row["outcome"], row.get("reason")) for row in rows]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", MODES)
+async def test_every_question_is_on_record_before_it_is_asked(make_broker, backend, mode) -> None:
+    """Each question goes in the audit log as it is asked (outcome `asked`, reason
+    `confirm-asked`), with who asked and what for; the call's own line follows its answer."""
+    setup = confirming(make_broker, backend)
+    async with Client(build(setup.broker), mode=mode, elicitation_callback=Person()) as client:
+        assert not (await client.call_tool("http_request", post(backend))).is_error
+    async with Client(
+        build(setup.broker), mode=mode, elicitation_callback=Person(action="decline")
+    ) as client:
+        assert (await client.call_tool("http_request", post(backend))).is_error
+    assert audit_rows(setup) == [
+        ("http_request", "asked", "confirm-asked"),
+        ("http_request", "ok", None),
+        ("http_request", "asked", "confirm-asked"),
+        ("http_request", "refused", "confirm-declined"),
+    ]
+    asked = json.loads(setup.audit_file.read_text().splitlines()[0])
+    assert (asked["caller"], asked["secrets"], asked["method"]) == ("stdio", ["API_TOKEN"], "POST")
+    assert asked["host"] == "api.example.test"
+
+
+@pytest.mark.anyio
+async def test_a_question_the_client_never_answers_is_on_record(make_broker, backend) -> None:
+    """Was a gap: with the 2026-07-28 protocol the call returns the question, and a client that
+    never calls again with an answer left no audit line at all. The question is now on record
+    when it is returned."""
+    setup = confirming(make_broker, backend)
+    before = len(backend.seen)
+    async with Client(build(setup.broker), mode="auto", elicitation_callback=Person()) as client:
+        await client.list_tools()
+        asked = await client.session.call_tool(
+            "http_request", post(backend), allow_input_required=True
+        )
+    assert isinstance(asked, InputRequiredResult)
+    assert audit_rows(setup) == [("http_request", "asked", "confirm-asked")]
+    assert len(backend.seen) == before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("http_request", None),
+        ("sign", {"secret": "HMAC_KEY", "algorithm": "hmac-sha256", "message": "payload"}),
+        ("generate_secret", {"name": "NEW_WEBHOOK_SECRET"}),
+    ],
+)
+async def test_a_question_left_open_when_the_call_is_cancelled_is_on_record(
+    make_broker, backend, tool, arguments
+) -> None:
+    """Was a gap: asked in the middle of the call (before 2026-07-28), a question still open when
+    the client cancelled the call (its own time limit, or the person stopping the agent) left no
+    audit line: the cancellation ended the call before anything was written. The refusal is now
+    written anyway (`confirm-cancelled`)."""
+    setup = confirming(make_broker, backend)
+    before = len(backend.seen)
+    person = Person(delay=30)  # never answers in time
+    async with Client(build(setup.broker), mode="legacy", elicitation_callback=person) as client:
+        with pytest.raises(Exception):  # noqa: B017 (the SDK's timeout error)
+            await client.call_tool(tool, arguments or post(backend), read_timeout_seconds=0.5)
+        with anyio.fail_after(5):
+            while len(audit_rows(setup)) < 2:
+                await anyio.sleep(0.02)
+    assert len(person.asked) == 1
+    assert audit_rows(setup) == [
+        (tool, "asked", "confirm-asked"),
+        (tool, "refused", "confirm-cancelled"),
+    ]
+    assert len(backend.seen) == before
+    assert "NEW_WEBHOOK_SECRET" not in setup.store.values
+
+
+@pytest.mark.anyio
+async def test_a_question_left_open_when_the_client_goes_away_is_on_record(
+    tmp_path, backend, pki
+) -> None:
+    """The same, end to end over stdio: the client goes away (its process ends, closing the
+    broker's stdin) while the person has not answered. The broker writes the call's refusal
+    before it exits."""
+    from tests.test_mcp_server import approve, broker_env, write_home
+
+    home = write_home(tmp_path, backend, pki)
+    raw = policy_module.read_raw(home / "policy.toml")
+    raw["secrets"]["API_TOKEN"]["confirm"] = "writes"
+    (home / "policy.toml").write_text(policy_module.dump(raw))
+    approve(home)
+    asked = anyio.Event()
+
+    async def person(context: Any, params: Any) -> ElicitResult:
+        asked.set()
+        await anyio.sleep_forever()
+        raise AssertionError  # never reached
+
+    arguments = {**post(backend), "url": f"https://localhost:{backend.port}/echo"}
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "secret_broker", "serve"], env=broker_env(home)
+    )
+    with (tmp_path / "server-stderr.log").open("w") as errlog:
+        async with (
+            anyio.create_task_group() as group,
+            Client(
+                stdio_client(params, errlog=errlog), mode="legacy", elicitation_callback=person
+            ) as client,
+        ):
+            group.start_soon(client.call_tool, "http_request", arguments)
+            with anyio.fail_after(30):
+                await asked.wait()
+            group.cancel_scope.cancel()
+    rows = []
+    with anyio.fail_after(10):  # the broker writes its line as it exits
+        while len(rows) < 2:
+            rows = [json.loads(line) for line in (home / "audit.log").read_text().splitlines()]
+            await anyio.sleep(0.05)
+    assert [(r["outcome"], r["reason"]) for r in rows] == [
+        ("asked", "confirm-asked"),
+        ("refused", "confirm-cancelled"),
+    ]
+    assert rows[1]["caller"] == "stdio" and rows[1]["secrets"] == ["API_TOKEN"]
+
+
+@pytest.mark.anyio
+async def test_a_question_that_cannot_be_put_on_record_is_not_asked(make_broker, backend) -> None:
+    setup = confirming(make_broker, backend)
+    setup.audit_file.mkdir()  # an audit path that cannot be written
+    person = Person()
+    before = len(backend.seen)
+    async with Client(build(setup.broker), mode="legacy", elicitation_callback=person) as client:
+        result = await client.call_tool("http_request", post(backend))
+    assert result.is_error and "the person was not asked" in result.content[0].text
+    assert person.asked == []
+    assert len(backend.seen) == before
+    setup.audit_file.rmdir()
+    async with Client(build(setup.broker), mode="legacy", elicitation_callback=person) as client:
+        assert not (await client.call_tool("http_request", post(backend))).is_error
+    assert audit_rows(setup)[0] == ("http_request", "refused", "audit-unavailable")
