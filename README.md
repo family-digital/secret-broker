@@ -11,8 +11,12 @@ and others listed in the [threat model](docs/threat-model.md#redaction)). An HTT
 secret it may not use as `[REDACTED]`, without its name. Values are entered by a person on the
 command line, never through the model.
 
-**Status: 0.1.0.** Reviewed once by its maintainers (2026-12-03); not independently audited. Read
-the threat model's limits before you rely on it.
+**Status: 0.1.0, not released; `main` is the supported version.** Reviewed by its maintainers on
+2026-12-03, and again on 2026-12-08; that review's findings are fixed
+([family-digital/launchpad-tracker#24](https://github.com/family-digital/launchpad-tracker/pull/24)
+and [family-digital/launchpad-tracker#26](https://github.com/family-digital/launchpad-tracker/pull/26),
+from when the broker lived in that repository). Not independently audited. Read the threat
+model's limits before you rely on it.
 
 ```text
 agent ──"GET https://api.acme.example/v1/items, Authorization: Bearer {{secret:ACME_TOKEN}}"──▶ broker
@@ -51,7 +55,8 @@ hidden prompt instead.
 Needs Python 3.12 or later and [uv](https://docs.astral.sh/uv/), on macOS or Linux ([On Windows](#on-windows) says what differs there).
 
 ```sh
-cd secret-broker                               # in a clone of this repository
+git clone https://github.com/family-digital/secret-broker
+cd secret-broker
 sh install.sh                                  # --aws for the aws store; run it again to update
 secret-broker policy init                      # writes ~/.config/secret-broker/policy.toml
 secret-broker policy add ACME_TOKEN \
@@ -372,11 +377,13 @@ shell script: follow the steps its first lines list by hand. What differs there:
 
 ## Development
 
+From the root of a clone:
+
 ```sh
-cd secret-broker
 uv sync --locked
 uv run pytest          # local HTTPS server with a CA made for the run; no network
 uv run ruff check . && uv run ruff format --check .
+python3 tools/leak_check.py
 ```
 
 The tests prove, among other things, that no tool result, log line (at DEBUG), audit line or
@@ -387,3 +394,31 @@ through the MCP SDK's client in process, over stdio and over HTTP.
 `build` group is the build backend, and asks for what `[build-system]` asks for (a test checks).
 After a change to `pyproject.toml`, run `uv lock`; `install.sh` reads the lock as it is and
 refuses one that does not match `pyproject.toml`.
+
+CI runs the same on Linux (Python 3.12 and 3.14) and macOS, and the suite on Windows. It also
+runs `sh install.sh` as above and then the installed command, again with `--aws`, and from copies
+whose `uv.lock` has one hash changed, which must stop; builds the wheel and source archive by hash
+and checks them with `tools/check_dist.py`; and sets up [separated mode](docs/separated-mode.md)
+end to end.
+
+`tools/leak_check.py` comes with no list of private names: it runs its pattern rules (account ids,
+home paths, email addresses, public IP addresses, cloud resource ids). If you keep a list of names
+that must never appear, hash it with `python3 tools/leak_check.py hash TERMS_FILE > HASHES`, keep
+the hash file outside the repository (a salted hash of a short name is found again by hashing a
+dictionary of names), and give it to the check with `--terms HASHES` or `LEAK_TERMS`.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) to report a security
+problem.
+
+## Who publishes it
+
+secret-broker is published by [Family Digital Foundation](https://familydigital.org/about), a
+501(c)(3) nonprofit that develops open safety standards.
+
+## Licence
+
+[MIT License with the Commons Clause](LICENSE). In short: you may use, copy and change everything here,
+including inside your own company as a tool. You may not sell it: no product or service offered to others
+for a fee whose value comes entirely or substantially from this software, hosting and consulting included.
+That condition makes this a source-available licence, not an open-source one. The licence text governs;
+this summary does not.

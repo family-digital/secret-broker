@@ -81,8 +81,8 @@ broker's account they try the keychain, warn that the anchor could not be writte
 
 ## Linux
 
-As an administrator, from a clone of this repository the agent's account cannot write (read the
-commit first: [Supply chain](threat-model.md#supply-chain)):
+As an administrator, with a clone of this repository that the agent's account cannot write (read
+the commit first: [Supply chain](threat-model.md#supply-chain)):
 
 ```sh
 # 1. The accounts. The agent's is an ordinary one: in no sudo, wheel or admin group.
@@ -96,7 +96,7 @@ sudo useradd --create-home agent
 #    `getfacl -s /opt` prints nothing. A default access list on a folder above gives every
 #    new folder its entries, whatever the umask. GitHub's Ubuntu runners have both on /opt.
 sudo install -d -o root -g root -m 0755 /opt/secret-broker
-cd secret-broker
+cd secret-broker                                  # the clone
 sudo -H env PATH=/usr/local/bin:/usr/bin:/bin UV_PYTHON=/usr/bin/python3 \
     sh install.sh --venv /opt/secret-broker/venv --bin /opt/secret-broker/bin
 sudo install -o root -g root -m 0755 examples/launch /opt/secret-broker/launch
@@ -208,7 +208,7 @@ sudo dscl . -create "$record" IsHidden 1
 #    administrators can change, such as python.org's installer. -H: root's HOME, so uv's
 #    cache is not written into yours.
 sudo install -d -o root -g wheel -m 0755 /opt/secret-broker
-cd secret-broker
+cd secret-broker                                  # the clone
 sudo -H env UV_PYTHON=/Library/Frameworks/Python.framework/Versions/3.14/bin/python3 \
     sh install.sh --venv /opt/secret-broker/venv --bin /opt/secret-broker/bin
 sudo install -o root -g wheel -m 0755 examples/launch /opt/secret-broker/launch

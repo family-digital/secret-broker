@@ -1,0 +1,31 @@
+# hatchling reads this file too: nothing below goes into the source archive, whatever
+# pyproject.toml's sdist include list says (tools/check_dist.py checks the archives).
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+
+# Local agent worktrees and settings
+.claude/worktrees/
+.claude/settings.local.json
+
+# Never commit secrets or local broker state
+.env
+.env.*
+*.pem
+*.key
+secrets.enc.json

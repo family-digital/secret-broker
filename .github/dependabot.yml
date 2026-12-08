@@ -1,0 +1,17 @@
+version: 2
+# `cooldown`: a new release is proposed no sooner than 7 days after it is published (security
+# updates come at once), so that one found to be malicious is usually withdrawn before it gets here.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  # uv.lock: the broker's runtime packages, the aws extra, the dev tools and the build backend (the `build` group).
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
