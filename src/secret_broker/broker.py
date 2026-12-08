@@ -27,8 +27,8 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, quote_plus, unquote_plus, urljoin, urlsplit
 
-from secret_broker import net, tls_probe
-from secret_broker.audit import Audit
+from secret_broker import callers, net, tls_probe
+from secret_broker.audit import Audit, AuditError
 from secret_broker.policy import (
     HEADER_NAME,
     HOST,
@@ -116,10 +116,27 @@ class Refused(Exception):
         self.message = message
 
 
+class _AuditDown(Exception):
+    """Audit lines are waiting and the log still cannot be written."""
+
+
+MAX_UNWRITTEN = 1000
+
+
+def _unlogged(written: bool) -> str:
+    if written:
+        return ""
+    return (
+        " (and its audit line could not be written: the broker sends nothing more until the "
+        "audit log can be written)"
+    )
+
+
 class _Call:
     """What the audit log and the error path need to know about the call in progress."""
 
     def __init__(self) -> None:
+        self.caller: str | None = None
         self.secrets: list[str] = []
         self.host: str | None = None
         self.method: str | None = None
@@ -135,12 +152,16 @@ class Broker:
         audit: Audit,
         resolver: net.Resolver = net.system_resolver,
         clock: Callable[[], float] = time.monotonic,
+        default_caller: callers.Caller | None = callers.STDIO,
     ) -> None:
         self.policy = policy
         self.stores = stores
         self.audit = audit
         self.resolver = resolver
         self.clock = clock
+        # Who a call without `callers.current` comes from: the stdio session, or, over HTTP,
+        # nobody (such a call is refused).
+        self.default_caller = default_caller
         self._lock = threading.Lock()
         self._generate_lock = threading.Lock()
         self._recent: dict[str, collections.deque[float]] = collections.defaultdict(
@@ -149,6 +170,8 @@ class Broker:
         self._usage: dict[str, dict[str, Any]] = collections.defaultdict(
             lambda: {"calls": 0, "refused": 0, "last_used": None}
         )
+        self._unwritten: list[dict[str, Any]] = []  # audit lines waiting for the log
+        self._lost = 0  # and lines beyond MAX_UNWRITTEN, counted
 
     # Shared machinery ------------------------------------------------------------------------
 
@@ -156,27 +179,92 @@ class Broker:
     def _call(self, tool: str) -> Iterator[_Call]:
         call = _Call()
         try:
+            call.caller = self._caller().name
+            self._write_unwritten()
             yield call
+        except _AuditDown as err:
+            self._keep(self._entry(call, tool, "refused", reason="audit-unavailable"))
+            raise BrokerError(str(err)) from None
         except Refused as err:
             self._count(call.secrets, refused=True)
-            self.audit.record(tool, "refused", reason=err.code, **self._where(call))
-            raise BrokerError(call.redactor.text(err.message)) from None
+            written = self._record(call, tool, "refused", reason=err.code)
+            raise BrokerError(call.redactor.text(err.message) + _unlogged(written)) from None
         except net.AddressRefused as err:
             self._count(call.secrets, refused=True)
-            self.audit.record(tool, "refused", reason=err.code, **self._where(call))
-            raise BrokerError(call.redactor.text(str(err))) from None
+            written = self._record(call, tool, "refused", reason=err.code)
+            raise BrokerError(call.redactor.text(str(err)) + _unlogged(written)) from None
         except BrokerError:
             raise
         except Exception as err:  # every other failure, described without its own text
-            self.audit.record(tool, "error", reason=type(err).__name__, **self._where(call))
-            raise BrokerError(call.redactor.text(describe(err))) from None
+            written = self._record(call, tool, "error", reason=type(err).__name__)
+            raise BrokerError(call.redactor.text(describe(err)) + _unlogged(written)) from None
         else:
             self._count(call.secrets, refused=False)
-            self.audit.record(tool, "ok", status=call.status, **self._where(call))
+            if not self._record(call, tool, "ok", status=call.status):
+                done = f"the backend answered {call.status}" if call.status else "it was done"
+                raise BrokerError(
+                    f"the {tool} call went through ({done}), but its audit line could not be "
+                    "written, so its result is withheld: do not repeat the call. The broker "
+                    "sends nothing more until the audit log can be written."
+                )
 
     @staticmethod
     def _where(call: _Call) -> dict[str, Any]:
-        return {"secrets": call.secrets, "host": call.host, "method": call.method}
+        return {
+            "caller": call.caller,
+            "secrets": call.secrets,
+            "host": call.host,
+            "method": call.method,
+        }
+
+    # The audit line of a call ----------------------------------------------------------------
+
+    def _entry(self, call: _Call, tool: str, outcome: str, **fields: Any) -> dict[str, Any]:
+        """The call's audit line. Its fields go through the call's redactor, like the answer: a
+        field that came from a backend (a redirect's host) can never put a value in the log."""
+        entry: dict[str, Any] = call.redactor.any({**self._where(call), **fields})  # type: ignore[assignment]
+        entry.update(tool=tool, outcome=outcome, when=datetime.now(UTC))
+        return entry
+
+    def _record(self, call: _Call, tool: str, outcome: str, **fields: Any) -> bool:
+        """Write the call's audit line. If the log cannot be written, keep the line for later
+        and return False: the broker then refuses every call until the line is written."""
+        entry = self._entry(call, tool, outcome, **fields)
+        try:
+            self.audit.record(**entry)
+        except (OSError, AuditError):
+            self._keep(entry)
+            return False
+        return True
+
+    def _keep(self, entry: dict[str, Any]) -> None:
+        with self._lock:
+            if len(self._unwritten) < MAX_UNWRITTEN:
+                self._unwritten.append(entry)
+            else:
+                self._lost += 1
+
+    def _write_unwritten(self) -> None:
+        """Before any call: write the lines kept while the log could not be written. Fails
+        closed: while they cannot be written, no call goes ahead."""
+        with self._lock:
+            waiting, self._unwritten = self._unwritten, []
+            lost, self._lost = self._lost, 0
+        if lost:
+            waiting.append(
+                {"tool": "audit", "outcome": "error", "reason": "lines-lost", "lost": lost}
+            )
+        for index, entry in enumerate(waiting):
+            try:
+                self.audit.record(**entry)
+            except (OSError, AuditError) as err:
+                with self._lock:
+                    self._unwritten[:0] = waiting[index:]
+                raise _AuditDown(
+                    f"the audit log cannot be written ({type(err).__name__}), so the broker "
+                    f"sends nothing until it can; {len(waiting) - index} line(s) wait to be "
+                    "written"
+                ) from None
 
     def _count(self, names: list[str], refused: bool) -> None:
         now = datetime.now(UTC).isoformat(timespec="seconds")
@@ -187,10 +275,24 @@ class Broker:
                 if not refused:
                     usage["last_used"] = now
 
+    def _caller(self) -> callers.Caller:
+        caller = callers.current.get() or self.default_caller
+        if caller is None:
+            raise Refused("no-caller", "the call came with no caller")
+        return caller
+
     def _secret(self, name: str) -> SecretPolicy:
+        caller = self._caller()
         secret = self.policy.secrets.get(name)
-        if secret is None:
-            raise Refused("unknown-secret", f"the policy has no secret named {name}")
+        if secret is None or not caller.may_use(name):
+            # A caller limited to some secrets learns nothing about the others, not even that
+            # they exist; the audit log tells the two cases apart.
+            message = (
+                f"the policy has no secret named {name}"
+                if caller.secrets is None
+                else f"no secret named {name} is available to this caller"
+            )
+            raise Refused("unknown-secret" if secret is None else "caller-not-allowed", message)
         return secret
 
     def _take_rate(self, secret: SecretPolicy) -> None:
@@ -244,6 +346,7 @@ class Broker:
 
     def list_secrets(self) -> dict[str, Any]:
         with self._call("list_secrets"):
+            caller = self._caller()
             with self._lock:
                 usage = {name: dict(u) for name, u in self._usage.items()}
             return {
@@ -262,6 +365,7 @@ class Broker:
                         "usage": usage.get(s.name, {"calls": 0, "refused": 0, "last_used": None}),
                     }
                     for s in self.policy.secrets.values()
+                    if caller.may_use(s.name)
                 ],
                 "hosts_without_secrets": list(self.policy.allowed_hosts),
             }

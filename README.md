@@ -86,16 +86,16 @@ goes):
 ### Over HTTP (one broker for several callers)
 
 ```sh
-secret-broker token new                        # prints a bearer token once; only its hash is kept
+secret-broker token new --name laptop --secrets ACME_TOKEN   # its token, shown once
 secret-broker serve --http                     # 127.0.0.1:8765, path /mcp
 claude mcp add --transport http secret-broker http://127.0.0.1:8765/mcp \
     --header "Authorization: Bearer <the token>"
 ```
 
 The broker listens on loopback by default and refuses to listen anywhere else without
-`--tls-cert` and `--tls-key`. Requests without the token get 401 before they reach MCP. The token
-is a credential for the broker (stored in the client's configuration); what it can do is bounded
-by the policy. See [docs/hosting.md](docs/hosting.md) for running one for a team.
+`--tls-cert` and `--tls-key`. Requests without a caller's token get 401 before they reach MCP;
+each caller may use only its own secrets ([HTTP callers](#http-callers)). See
+[docs/hosting.md](docs/hosting.md) for running one for a team.
 
 ## The policy
 
@@ -138,11 +138,59 @@ wipe memory; see the threat model). To check an answer, `http_request` reads eve
 policy names, not only those it sends: with the `aws` store, that is one Secrets Manager read per
 secret per request.
 
+## HTTP callers
+
+Over HTTP, each caller (a person's agent, a CI job) has its own bearer token, and may use only
+the secrets it was given:
+
+```sh
+secret-broker token new --name ci --secrets RELEASE_TOKEN,STATUS_KEY   # or --all-secrets
+secret-broker token list                       # names, secrets, created, last used; never a token
+secret-broker token revoke ci                  # its next request gets 401; no restart
+```
+
+`list_secrets` shows a caller only its secrets, and a call that uses any other (in a placeholder,
+`sign` or `generate_secret`) is refused before anything is read or sent, with the same words as a
+secret that does not exist. Each audit line names its caller. `--secrets` or `--all-secrets` is
+required: a token for every secret is a choice you make, not the default. Names you give that
+are not in the policy yet are allowed, with a note.
+
+Tokens are random, printed once and kept as SHA-256 hashes in `http-tokens.json` (mode 0600),
+compared in constant time. The running broker reads that file again when it changes, so `new`
+and `revoke` take effect at once. A token is a credential: it sits in the caller's MCP
+configuration, which the caller's harness can read. The one token of earlier versions
+(`http-token.sha256`) keeps working: the next `serve --http` or `token` command makes it the
+caller `default`, with every secret, as before.
+
 ## Audit log
 
-`~/.config/secret-broker/audit.log`: one JSON line per tool call with the time, tool, outcome,
-secret names, destination host, method, HTTP status and, for a refusal, a reason code. Never a value
-and never a body.
+`~/.config/secret-broker/audit.log` (mode 0600): one JSON line per tool call with the time, the
+caller (`stdio`, or an HTTP caller's name), tool, outcome, secret names, destination host,
+method, HTTP status and, for a refusal, a reason code. Never a value, a body or a token. `token
+new` and `token revoke` are logged too, as the caller `cli`.
+
+```sh
+secret-broker audit show --since 2h --outcome refused   # also --secret, --tool, --caller
+secret-broker audit show --follow --json                # new lines as they come, as written
+secret-broker audit verify                              # exit 1 if a line was changed or removed
+```
+
+The lines form a hash chain: each carries `seq` and `prev`, the SHA-256 of the line before. The
+latest seq and hash are also kept in the keychain (the anchor, under the policy's
+`keychain_service`), so lines cut off the end, or an end rewritten with a new chain, show too.
+`verify` names each broken link, then notes what it could not check. Several broker processes
+(one per stdio session) write one chain, taking turns through `audit.log.lock`. At 10 MiB the
+file becomes `audit.log.1` (then `.2`, and so on; none is deleted) and the chain runs on across
+them. Lines from older versions, without `seq`, are kept and reported as not checked.
+
+Without a keychain (in a container, say), run `serve --audit-anchor none` and
+`audit verify --anchor none`: changes in the middle still show, lines cut off the end do not. If
+the anchor cannot be written, calls go on and the broker warns once on stderr. If the log itself
+cannot be written, the call that found out says so (and that it went through), and the broker
+sends nothing more until the log can be written; the lines it held are written then.
+
+This shows tampering; it does not prevent it. Whatever runs as the broker's OS account can
+rewrite the file and the anchor together ([threat model](docs/threat-model.md), limit 11).
 
 ## Development
 

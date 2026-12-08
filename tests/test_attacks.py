@@ -21,7 +21,7 @@ import pytest
 from secret_broker import net
 from secret_broker import policy as policy_module
 from secret_broker.broker import BrokerError
-from secret_broker.http_auth import BearerAuth
+from secret_broker.http_auth import BearerAuth, TokenFile
 from secret_broker.redact import Redactor, forms
 from secret_broker.stores import StoreError
 
@@ -292,7 +292,7 @@ def test_generate_secret_never_replaces_a_value_under_concurrency(setup) -> None
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("kind", ["websocket", "something-else"])
-async def test_the_http_transport_refuses_every_scope_but_http_and_lifespan(kind) -> None:
+async def test_the_http_transport_refuses_every_scope_but_http_and_lifespan(kind, tmp_path) -> None:
     """Was a gap (no route used it yet): the bearer check looked only at `http` scopes, so a
     WebSocket scope reached the app without a token."""
     reached: list[str] = []
@@ -308,7 +308,7 @@ async def test_the_http_transport_refuses_every_scope_but_http_and_lifespan(kind
     async def receive():  # type: ignore[no-untyped-def]
         return {"type": "websocket.connect"}
 
-    auth = BearerAuth(app, "0" * 64)
+    auth = BearerAuth(app, TokenFile(tmp_path / "http-tokens.json"))
     await auth({"type": kind, "headers": []}, receive, send)
     assert reached == []
     await auth({"type": "lifespan"}, receive, send)

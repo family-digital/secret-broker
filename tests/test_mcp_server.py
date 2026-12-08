@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -12,6 +13,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx2
@@ -22,11 +24,12 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 from secret_broker import policy as policy_module
-from secret_broker.http_auth import BearerAuth, new_token
+from secret_broker.http_auth import BearerAuth, TokenFile, new_token
 from secret_broker.redact import forms
 from secret_broker.server import build
 
 TOOLS = {"list_secrets", "http_request", "sign", "generate_secret", "tls_info"}
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.anyio
@@ -76,12 +79,23 @@ def write_home(home: Path, backend, pki) -> Path:  # type: ignore[no-untyped-def
     return home
 
 
+def broker_env(home: Path) -> dict[str, str]:
+    """The environment for a broker in another process: its home, and a keyring in a file there
+    in place of the real keychain."""
+    return {
+        **os.environ,
+        "SECRET_BROKER_HOME": str(home),
+        "PYTHON_KEYRING_BACKEND": "tests.file_keyring.FileKeyring",
+        "SECRET_BROKER_TEST_KEYRING": str(home / "test-keyring.json"),
+        "PYTHONPATH": os.pathsep.join(filter(None, [str(ROOT), os.environ.get("PYTHONPATH")])),
+    }
+
+
 def cli(home: Path, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "SECRET_BROKER_HOME": str(home)}
     return subprocess.run(
         [sys.executable, "-m", "secret_broker", *args],
         input=stdin,
-        env=env,
+        env=broker_env(home),
         capture_output=True,
         text=True,
     )
@@ -99,7 +113,7 @@ async def test_stdio_server_end_to_end(tmp_path, backend, pki) -> None:
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "secret_broker", "serve"],
-        env={**os.environ, "SECRET_BROKER_HOME": str(home)},
+        env=broker_env(home),
     )
     async with Client(stdio_client(params, errlog=errlog)) as client:
         tools = await client.list_tools()
@@ -141,14 +155,15 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-@pytest.fixture
-def http_server(setup, tmp_path):  # type: ignore[no-untyped-def]
-    token = new_token(tmp_path / "token.sha256")
-    app = build(setup.broker).streamable_http_app(host="127.0.0.1")
+@contextlib.contextmanager
+def serving(broker, tokens: Path) -> Iterator[str]:  # type: ignore[no-untyped-def]
+    """The broker over streamable HTTP on a free loopback port, as `serve --http` runs it."""
+    broker.default_caller = None
+    app = build(broker).streamable_http_app(host="127.0.0.1")
     port = free_port()
     server = uvicorn.Server(
         uvicorn.Config(
-            BearerAuth(app, (tmp_path / "token.sha256").read_text().strip()),
+            BearerAuth(app, TokenFile(tokens)),
             host="127.0.0.1",
             port=port,
             log_level="warning",
@@ -160,9 +175,18 @@ def http_server(setup, tmp_path):  # type: ignore[no-untyped-def]
     deadline = time.monotonic() + 10
     while not server.started and time.monotonic() < deadline:
         time.sleep(0.05)
-    yield f"http://127.0.0.1:{port}/mcp", token
-    server.should_exit = True
-    thread.join(5)
+    try:
+        yield f"http://127.0.0.1:{port}/mcp"
+    finally:
+        server.should_exit = True
+        thread.join(5)
+
+
+@pytest.fixture
+def http_server(setup, tmp_path):  # type: ignore[no-untyped-def]
+    token = new_token(tmp_path / "http-tokens.json", "test", None)
+    with serving(setup.broker, tmp_path / "http-tokens.json") as url:
+        yield url, token
 
 
 def test_http_refuses_callers_without_the_token(http_server) -> None:
@@ -191,7 +215,7 @@ async def test_http_serves_callers_with_the_token(http_server) -> None:
 def test_serve_refuses_to_listen_off_loopback_without_tls(tmp_path, backend, pki) -> None:
     home = write_home(tmp_path, backend, pki)
     assert "token new" in cli(home, "serve", "--http").stderr
-    assert cli(home, "token", "new").returncode == 0
+    assert cli(home, "token", "new", "--name", "test", "--all-secrets").returncode == 0
     done = cli(home, "serve", "--http", "--host", "0.0.0.0")
     assert done.returncode == 2
     assert "without TLS" in done.stderr

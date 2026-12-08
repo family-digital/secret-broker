@@ -30,7 +30,7 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
 | The backends a secret may go to | With that secret | They receive it; that is the point |
 | The model, its provider, the harness, its transcript and logs | No | The broker exists to keep values from them |
 | Text the agent reads (web pages, issues, files, backend answers) | No | It may carry instructions (prompt injection) |
-| Callers of the HTTP transport | Not with values; with the policy's authority | A caller with the token can make any request the policy allows |
+| Callers of the HTTP transport | Not with values; each with the authority of its own secrets | A caller with a token can make any request the policy allows with the secrets that token lists |
 
 ## Limits, honestly
 
@@ -88,9 +88,23 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
    whole exchange, so a server that sends a byte at a time can keep a call open for a long time.
    This costs availability, never a value.
 
-10. **The HTTP transport has one token for all callers.** Everyone with it has the same authority.
-    The token lives in each client's configuration, which the harness can read. Rotate it with
-    `secret-broker token new` (it replaces the old one).
+10. **An HTTP caller holds the authority of its secrets.** Each caller has its own token and may
+    use only the secrets it was given (`token new --name NAME --secrets A,B`); within those,
+    everything the policy allows (limit 1). A token made with `--all-secrets` holds the policy's
+    whole authority, as the one token of earlier versions did (it becomes the caller `default`
+    that way). A token lives in its client's configuration, which that client's harness can read:
+    whoever holds a leaked token holds its secrets' authority until `token revoke`, which takes
+    effect at its next request. Anyone who can write the broker's directory can add a token.
+
+11. **The audit log shows tampering; it does not stop it.** Each line holds the hash of the line
+    before, and the latest hash is anchored in the keychain, so an edit of the log file alone
+    (a line changed, removed, inserted, or cut off the end) shows in `audit verify`. But whatever
+    runs as the broker's OS account, such as an agent with a shell on that account, can rewrite
+    the file and the anchor together, or delete both. Deleting a whole log, or its oldest files,
+    reads like old files removed and is only noted. With `--audit-anchor none`, lines cut off the
+    end do not show. Lines appended by hand after the anchor are noted, not counted as broken.
+    For a record that holds against that account, run the broker as its own OS user and send
+    each line to a log service as it is written ([hosting.md](hosting.md)).
 
 ## Mitigations: what each covers and what it does not
 
@@ -107,13 +121,13 @@ the agent can do, as often as the rate limit lets it, for whatever reason it was
 | Response headers allow-listed; `Set-Cookie` and authorization headers never returned; header values and the reason phrase redacted as the bytes that came (so UTF-8 in a header is found) | Session cookies and credentials in headers | A backend putting them in the body (redacted only if they are stored values) |
 | Compressed bodies withheld (limit 2 lists what is recognized) | Values hidden from redaction by gzip or similar, however the answer labels it | A compressed stream with no header sent as plain binary |
 | Errors described by the broker in its own words, then redacted; exceptions never passed through | Values inside library error messages (for example an invalid header value) | |
-| Audit log of names, hosts, methods, statuses and reasons | Knowing afterwards what was used where | Preventing misuse in the moment |
+| Audit log (mode 0600) of callers, secret names, hosts, methods, statuses and reasons; every field redacted like an answer; a hash chain whose end is anchored in the keychain, written by every broker process in turn under a lock, rotated without deleting; a call whose line cannot be written is reported as done, and no call goes ahead until the log can be written | Knowing afterwards who used what where; a line changed, removed, inserted or cut off the end of the file, found by `audit verify`; a value in a field that came from a backend (a redirect's host) | Preventing misuse in the moment; whatever runs as the broker's OS account rewriting the file and the anchor together (limit 11) |
 | Rate limit per secret | Bulk misuse | A few harmful calls |
 | Values shorter than 8 characters refused | Guessable values, and over-broad redaction of short strings | A guessable value of 8 or more characters (limit 7) |
 | A query parameter that holds a secret may not hold `;` | Servers that also split a query on `;` receiving the secret as another parameter | |
 | `generate_secret` creates under a lock and never replaces a value | Two calls at once in one broker process | Two broker processes sharing one store at the same moment |
 | Secret names starting `__secret_broker` reserved | The encrypted file's own key, kept in the keychain, being named, sent or replaced as a secret | |
-| HTTP transport: loopback by default, TLS required elsewhere, bearer token checked against a stored hash before MCP, every connection that is not HTTP (WebSocket) refused, DNS-rebinding guard on the Host header | Other people on the network, and web pages in a local browser, calling the broker | A caller who has the token |
+| HTTP transport: loopback by default, TLS required elsewhere, a token per caller checked against stored hashes in constant time before MCP, the token file read again when it changes, each caller limited to its own secrets (any other refused before a value is read or a request sent, and left out of `list_secrets`), every connection that is not HTTP (WebSocket) refused, DNS-rebinding guard on the Host header | Other people on the network, and web pages in a local browser, calling the broker; a caller using another caller's secrets, or learning that they exist; a revoked or replaced token, from its next request | A caller who has a token, within its secrets (limit 10) |
 | Encrypted file store: AES-256-GCM, each value bound to its name, key from scrypt or the keychain, file mode 0600 | A copied file without its passphrase or keychain; swapped or edited entries | Someone with the passphrase file or keychain access |
 | AWS store read at use time with the runner's own credentials, never written | Values copied to the broker's disk | Whoever can read that AWS secret |
 

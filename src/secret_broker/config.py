@@ -1,4 +1,4 @@
-"""Where the broker keeps its files: the policy, the audit log and the HTTP token's hash."""
+"""Where the broker keeps its files: the policy, the audit log and the HTTP callers' tokens."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ from pathlib import Path
 HOME_ENV = "SECRET_BROKER_HOME"
 POLICY_FILE = "policy.toml"
 AUDIT_FILE = "audit.log"
-TOKEN_FILE = "http-token.sha256"  # noqa: S105 (a file name; the file holds a hash)
+TOKENS_FILE = "http-tokens.json"
+TOKEN_FILE = "http-token.sha256"  # noqa: S105 (the one token of earlier versions; migrated)
 
 
 def home() -> Path:

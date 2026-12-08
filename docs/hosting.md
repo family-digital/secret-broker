@@ -12,7 +12,7 @@ same service credentials and nobody should hold those credentials on a laptop.
 ```text
  people's agents ─┐                       ┌──────────── team network only ─────────────┐
  CI agents ───────┼── VPN / private net ─▶│ TLS listener ─▶ secret-broker (HTTP mode) │──▶ backends
- scheduled agents ┘   bearer token        │                 policy (read-only file)    │    (https,
+ scheduled agents ┘   a token per caller  │                 policy (read-only file)    │    (https,
                                           │                 audit log ─▶ log service   │     allow-listed)
                                           │                 store: cloud secret store  │
                                           └────────────────────────────────────────────┘
@@ -27,30 +27,49 @@ same service credentials and nobody should hold those credentials on a laptop.
 - **The store** is the cloud's secret store (the `aws` store with AWS Secrets Manager), read at
   use time with the task's own role. Grant that role read access to exactly the secrets the policy
   names (for example everything under one prefix), and nothing else; nobody's laptop needs them.
-- **The audit log** goes to the log service. It holds secret names, hosts, methods and statuses,
-  never values or bodies, so it can be kept and searched like any service log. Alert on bursts of
-  refusals.
+- **The audit log** goes to the log service, line by line as it is written (for example a
+  sidecar that follows `audit.log` and its rotated files). It holds callers, secret names, hosts,
+  methods and statuses, never values, bodies or tokens (every field goes through the redactor),
+  so it can be kept and searched like any service log. Alert on bursts of refusals, and on
+  `caller-not-allowed` and `audit-unavailable` reasons. The copy in the log service is the record
+  that holds: whoever controls the task can rewrite the file in it. Each line keeps its `seq` and
+  `prev`, so a gap or an edit shows in the shipped copy too; a container has no keychain, so run
+  `serve --audit-anchor none` there. If the log cannot be written, the broker stops sending until
+  it can.
 - **Egress** only to the hosts in the policy where the network can enforce it (an egress proxy or
   DNS firewall); the broker enforces it anyway.
 
 ## Who may call it
 
-Today the HTTP transport has **one bearer token**, and every caller with it has the policy's full
-authority. So run **one broker per group of callers that should have the same authority**, each
-with its own policy and token: for example one for CI agents (write tokens for the release
-service) and one for people's agents (read-only tokens). Hand the token to callers the way you
-hand out other service credentials, and rotate it with `secret-broker token new`.
+Each caller gets **its own token, limited to the secrets it needs**, and every audit line names
+it:
 
-A natural next step, not built yet: one token per caller, each mapped to the secrets that caller
-may use, with the caller's name in every audit line.
+```sh
+secret-broker token new --name ci-release --secrets RELEASE_TOKEN
+secret-broker token new --name agents --secrets STATUS_READ_KEY,DOCS_READ_KEY
+secret-broker token list
+secret-broker token revoke ci-release          # its next request gets 401; no restart
+```
+
+A caller is refused every other secret before anything is read or sent, and does not see the
+others in `list_secrets`. Avoid `--all-secrets` on a shared broker. Hand each token to its caller
+the way you hand out other service credentials; to rotate one, make a new token under a new name,
+move the caller to it, then revoke the old. The token file, `http-tokens.json`, holds hashes only;
+in a container keep it on a volume (or bake it in and redeploy to change it), since the broker
+reads it again whenever it changes.
+
+What the policy allows a secret is still the same for every caller who may use it. When two
+groups need the same credential with different limits (hosts, methods, rate), store it twice
+under two names, or run one broker per group.
 
 ## What changes in the threat model
 
 - The values are on the hosting account, not on laptops: whoever administers that account, the
   container platform or the secret store can read them. Choose the account accordingly.
 - "The caller's own credentials" for the `aws` store become the broker's task role.
-- The bearer token is now a credential with real reach. It lives in each client's MCP
-  configuration, which the client's harness can read; treat it like a service password.
+- Each caller's token is a credential with the reach of its secrets. It lives in that client's
+  MCP configuration, which the client's harness can read; treat it like a service password, and
+  revoke it when the caller goes away.
 - Everything in [threat-model.md](threat-model.md) still holds: an allowed call is still allowed,
   whoever's agent makes it.
 

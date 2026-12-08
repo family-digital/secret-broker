@@ -160,8 +160,12 @@ def test_audit_lines_name_secrets_and_hosts_only(setup, values) -> None:
     assert lines[-1]["secrets"] == ["API_TOKEN"]
     assert lines[-1]["host"] == "api.example.test"
     assert lines[-1]["status"] == 200
+    assert lines[-1]["caller"] == "stdio"
     assert set(lines[-1]) <= {
         "time",
+        "caller",
+        "seq",
+        "prev",
         "tool",
         "outcome",
         "secrets",

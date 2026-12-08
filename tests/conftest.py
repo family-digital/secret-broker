@@ -23,11 +23,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
+import keyring
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+from keyring.backend import KeyringBackend
+from keyring.errors import PasswordDeleteError
 
 from secret_broker import policy as policy_module
 from secret_broker.audit import Audit
@@ -41,6 +44,35 @@ HOSTS = ("api.example.test", "other.example.test", "evil.example.test", "localho
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+class MemoryKeyring(KeyringBackend):
+    priority = 1  # type: ignore[assignment]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.items: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, username: str) -> str | None:
+        return self.items.get((service, username))
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self.items[(service, username)] = password
+
+    def delete_password(self, service: str, username: str) -> None:
+        if self.items.pop((service, username), None) is None:
+            raise PasswordDeleteError(username)
+
+
+@pytest.fixture(autouse=True)
+def keychain() -> Iterator[MemoryKeyring]:
+    """No test touches the real keychain: in this process every test gets a keyring in memory
+    (tests that start the broker in another process give it tests.file_keyring)."""
+    previous = keyring.get_keyring()
+    backend = MemoryKeyring()
+    keyring.set_keyring(backend)
+    yield backend
+    keyring.set_keyring(previous)
 
 
 # A certificate authority and a server certificate, made for this test run ----------------------
