@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-aws = ["boto3>=1.40"]
+aws = ["boto3>=1.44.20"]
 
 [project.urls]
 Source = "https://github.com/family-digital/secret-broker"
@@ -29,7 +29,7 @@ secret-broker = "secret_broker.cli:main"
 
 [dependency-groups]
 dev = [
-    "boto3>=1.40",
+    "boto3>=1.44.20",
     "pytest>=9.2",
     "ruff>=0.17",
 ]
