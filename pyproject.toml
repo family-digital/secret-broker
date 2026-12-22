@@ -13,7 +13,7 @@ dependencies = [
     "cryptography>=51",
     "keyring>=25.6",
     "mcp>=2.3,<3",
-    "uvicorn>=0.31.1",
+    "uvicorn>=0.57.0",
 ]
 
 [project.optional-dependencies]
