@@ -31,7 +31,7 @@ secret-broker = "secret_broker.cli:main"
 dev = [
     "boto3>=1.40",
     "pytest>=9.2",
-    "ruff>=0.17",
+    "ruff>=0.17.7",
 ]
 # What builds the broker's wheel: the same as [build-system] requires, here so that uv.lock pins
 # it and what it needs by hash. install.sh builds with these and nothing else (--require-hashes).
